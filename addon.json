@@ -1,0 +1,6 @@
+{
+	"title": "ZZZToon - Zenless Zone Zero style shading",
+	"type": "effects",
+	"tags": ["cartoon", "roleplay"],
+	"ignore": [".git*", "*.md", "LICENSE", "NOTICE", "reference/*", "shader_src/*", "tools/*", "*.py", "*.pyc"]
+}

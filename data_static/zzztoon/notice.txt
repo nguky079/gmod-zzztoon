@@ -1,0 +1,66 @@
+ZZZToon: a modified version, Based on HJT_Shaders by HJT Studio. Not an official release and not endorsed by them.
+Licensed GPL-3.0-or-later (license.txt) with the extra terms below.
+Source: https://github.com/nguky079/gmod-zzztoon
+
+The original NOTICE follows.
+
+HJT_Shaders - Copyright (C) 2026 HJT Studio
+
+LICENCE
+
+The add-on code (hjt_shaders/) and the build tools (tools/) are free software under the
+GNU General Public License v3.0 or later (see LICENSE). Blender add-ons run inside Blender's GPL Python API,
+so the GPL applies to them.
+
+You may use HJT_Shaders for any purpose, including commercial renders and animations. Credit in your work
+("Shaders: HJT_Shaders by Gladius_Tyrfing / HJT Studio") is appreciated but not required.
+
+LEARNING FROM THE SHADERS
+
+You are welcome to read the add-on and its shaders, study how they work, and use what you learn to build
+your own shaders and tools.
+
+THE ORIGINAL STAYS THE ORIGINAL
+
+HJT_Shaders is published only by HJT Studio, at https://github.com/GladiusTyrfing/HJT_Shaders.
+The original add-on and its shaders may not be republished in modified form as HJT_Shaders.
+
+As permitted by section 7 of the GNU General Public License v3.0, the following additional terms apply to
+this work and to every modified version of it:
+
+1. Names and logo. A modified version must not use the names "HJT_Shaders", "HJT Studio" or "HJT", or the
+   HJT logo, in its name, add-on id, description, menus, store pages or promotion. Rights to these names and
+   the logo are not granted by this licence (GPL section 7 e).
+
+2. Marked as modified. A modified version must state clearly, in its name or description and in the
+   add-on's information, that it is a modified version and is different from the original (GPL section 7 c).
+
+3. No misrepresentation. A modified version must not claim or suggest that it is the original HJT_Shaders,
+   an official update or release, or made, approved or endorsed by HJT Studio (GPL section 7 c).
+
+4. Credit. A modified version must keep this NOTICE, the copyright lines and the author attribution
+   "Based on HJT_Shaders by HJT Studio" (GPL section 7 b).
+
+If you share a modified version, the GPL also requires you to share its full source under the same licence.
+
+RIG TOOLS
+
+Parts of the rig tools (hjt_shaders/rigging/) are adapted from JD's Rigify by JD, used with JD's permission.
+They are released here under the same licence as the rest of the add-on.
+
+GAME DATA
+
+The folder data/ holds material data, lookup tables and textures taken from the games each profile supports,
+so the shaders can rebuild the games' look. These files belong to their publishers (for Zenless Zone Zero:
+HoYoverse / COGNOSPHERE). They are provided for fan, study and non-commercial rendering use, are not covered by
+the GPL, and are removed on request by the rights holder.
+
+ICONS
+
+The section icons in hjt_shaders/icons/ named sec_*.png are drawn from Material Design Icons
+(https://pictogrammers.com/library/mdi/), licensed under the Apache License 2.0. The group icons (kind_*.png)
+and game icons (game_*.png) are taken from the games and belong to their publishers, like the game data above.
+The Discord and GitHub icons are trademarks of their owners and only link to the HJT Studio pages.
+
+HJT_Shaders is a fan project. It is not affiliated with or endorsed by HoYoverse, COGNOSPHERE or any other game
+publisher.

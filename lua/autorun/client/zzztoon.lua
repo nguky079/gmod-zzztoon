@@ -1,0 +1,819 @@
+-- ZZZToon: feeds light and head direction to the toon shaders and draws the outline pass.
+-- Based on HJT_Shaders by HJT Studio (modified version). GPL-3.0-or-later.
+
+local cvEnable = CreateClientConVar("zzztoon_enable", "1", true, false, "Replace ported characters' materials with toon ones")
+local cvFlex = CreateClientConVar("zzztoon_flex", "1", true, false, "Face flexes, 0 = static face")
+local cvOutline = CreateClientConVar("zzztoon_outline", "1", true, false, "Draw toon outlines")
+local cvOutlineDist = CreateClientConVar("zzztoon_outline_distance", "1500", true, false, "Outlines stop past this distance (units)")
+local cvSee = CreateClientConVar("zzztoon_eyes_through_hair", "0.6", true, false, "How strongly eyes and brows show through the hair, 0 = off", 0, 1)
+local cvRim = CreateClientConVar("zzztoon_rim", "1", true, false, "Rim light strength, 1 = the game's value", 0, 4)
+local cvMap = CreateClientConVar("zzztoon_map_light", "0.6", true, false, "How much map lighting affects the character, 0 = studio light", 0, 1)
+local cvMin = CreateClientConVar("zzztoon_min_light", "0.35", true, false, "Darkest the key light may get", 0, 1)
+local cvYaw = CreateClientConVar("zzztoon_light_yaw", "-1", true, false, "Fixed light yaw in degrees, -1 = follow the map", -1, 360)
+
+local AMBIENT = Vector(0.18039, 0.19216, 0.2)
+local SKY = Vector(0.4, 0.4, 0.82):GetNormalized()
+local AXES = { Vector(1, 0, 0), Vector(-1, 0, 0), Vector(0, 1, 0), Vector(0, -1, 0), Vector(0, 0, 1), Vector(0, 0, -1) }
+
+local function luminance(c) return c.x * 0.3 + c.y * 0.59 + c.z * 0.11 end
+
+---------------------------------------------------------------- light
+
+local function sampleLight(ent, st)
+	local pos = ent:WorldSpaceCenter()
+	local dir
+
+	local sun = util.GetSunInfo()
+	if sun and sun.direction then
+		local tr = util.TraceLine({ start = pos, endpos = pos + sun.direction * 32768, filter = ent, mask = MASK_OPAQUE })
+		if tr.HitSky or not tr.Hit then dir = sun.direction end
+	end
+
+	-- No sun here: lean towards wherever the map is brightest
+	if not dir then
+		local sum = Vector(0, 0, 0.0001)
+		for _, axis in ipairs(AXES) do
+			sum = sum + axis * luminance(render.ComputeLighting(pos, axis))
+		end
+		dir = sum:GetNormalized() + SKY * 0.5
+	end
+	dir = Vector(dir.x, dir.y, dir.z)
+	dir:Normalize()
+
+	if cvYaw:GetFloat() >= 0 then dir = Angle(-40, cvYaw:GetFloat(), 0):Forward() end
+
+	local c = render.ComputeLighting(pos, dir)
+	local k, low = cvMap:GetFloat(), cvMin:GetFloat()
+	-- Keep the hue of the map light but limit its range, so the toon bands stay readable
+	local peak = math.max(c.x, c.y, c.z, 0.001)
+	local level = math.Clamp(peak, low, 1)
+	st.goalDir = dir
+	st.goalColor = LerpVector(k, Vector(1, 1, 1), c * (level / peak))
+end
+
+local states = setmetatable({}, { __mode = "k" })
+
+local function getState(ent)
+	local st = states[ent]
+	if not st then
+		st = { frame = -1, next = 0 }
+		states[ent] = st
+	end
+	if st.frame == FrameNumber() then return st end
+	st.frame = FrameNumber()
+
+	if CurTime() >= st.next or st.next > CurTime() + 1 then
+		st.next = CurTime() + 0.1
+		sampleLight(ent, st)
+	end
+	local f = st.dir and math.min(RealFrameTime() * 8, 1) or 1
+	st.dir = f == 1 and st.goalDir or LerpVector(f, st.dir, st.goalDir)
+	st.color = f == 1 and st.goalColor or LerpVector(f, st.color, st.goalColor)
+	return st
+end
+
+---------------------------------------------------------------- head
+
+-- Finds the face's forward and left directions. Uses the "eyes" attachment when the model has one. Otherwise it
+-- picks the head bone axes that best matched the body's facing so far, as heads rarely turn past 45 degrees.
+local headAxes = {}
+
+local function boneAxes(ang)
+	local f, r, u = ang:Forward(), ang:Right(), ang:Up()
+	return { f, -f, r, -r, u, -u }
+end
+
+local function headDirections(ent)
+	local att = ent:LookupAttachment("eyes")
+	if att and att > 0 then
+		local a = ent:GetAttachment(att)
+		if a then return a.Ang:Forward(), -a.Ang:Right() end
+	end
+
+	local body = ent:IsPlayer() and Angle(0, ent:GetRenderAngles() and ent:GetRenderAngles().y or ent:EyeAngles().y, 0) or ent:GetAngles()
+	local bone = ent:LookupBone("ValveBiped.Bip01_Head1")
+	local m = bone and ent:GetBoneMatrix(bone)
+	if not m then return body:Forward(), -body:Right() end
+
+	local axes = boneAxes(m:GetAngles())
+	local best = headAxes[ent:GetModel()] or { score = -1 }
+	headAxes[ent:GetModel()] = best
+	local fi, fd, li, ld = 1, -2, 1, -2
+	for i, a in ipairs(axes) do
+		local d = a:Dot(body:Forward())
+		if d > fd then fi, fd = i, d end
+		d = a:Dot(-body:Right())
+		if d > ld then li, ld = i, d end
+	end
+	if fd + ld > best.score and fi ~= li then
+		best.score, best.fwd, best.left = fd + ld, fi, li
+	end
+	if not best.fwd then return body:Forward(), -body:Right() end
+	return axes[best.fwd], axes[best.left]
+end
+
+---------------------------------------------------------------- constants
+
+local function apply(mat, ent)
+	local st = getState(ent)
+	if st.headFrame ~= st.frame then
+		st.headFrame = st.frame
+		local fwd, left = headDirections(ent)
+		st.headL, st.headF = st.dir:Dot(left), st.dir:Dot(fwd)
+		local bone = ent:LookupBone("ValveBiped.Bip01_Head1")
+		local m = bone and ent:GetBoneMatrix(bone)
+		st.headPos = m and m:GetTranslation() or ent:WorldSpaceCenter()
+		st.headFwd = fwd
+	end
+	local d, c = st.dir, st.color
+	local amb = Lerp(cvMap:GetFloat(), 1, math.min(luminance(c) * 1.2, 1))
+
+	mat:SetFloat("$c0_x", d.x) mat:SetFloat("$c0_y", d.y) mat:SetFloat("$c0_z", d.z)
+	mat:SetFloat("$c0_w", st.see or 0)
+	mat:SetFloat("$c1_x", c.x) mat:SetFloat("$c1_y", c.y) mat:SetFloat("$c1_z", c.z)
+	mat:SetFloat("$c1_w", st.headL)
+	mat:SetFloat("$c2_x", AMBIENT.x * amb) mat:SetFloat("$c2_y", AMBIENT.y * amb) mat:SetFloat("$c2_z", AMBIENT.z * amb)
+	mat:SetFloat("$c2_w", st.headF)
+	mat:SetFloat("$c3_x", cvRim:GetFloat())
+	local h = st.headPos
+	mat:SetFloat("$c3_y", h.x) mat:SetFloat("$c3_z", h.y) mat:SetFloat("$c3_w", h.z)
+end
+
+-- Hands and ragdolls take their light from the entity that wears them
+local function applyFor(mat, ent)
+	local owner = ent:GetClass() == "gmod_hands" and ent:GetOwner()
+	apply(mat, IsValid(owner) and owner or ent)
+end
+
+matproxy.Add({
+	name = "ZZZToon",
+	init = function() end,
+	bind = function(_, mat, ent)
+		if IsValid(ent) then applyFor(mat, ent) end
+	end
+})
+
+---------------------------------------------------------------- outline pass
+
+local MAT_HIDE = CreateMaterial("zzztoon_hide", "UnlitGeneric", { ["$basetexture"] = "vgui/white", ["$no_draw"] = 1 })
+local modelInfo = {}
+local retryAt = {}
+
+-- Faces come in an extra version that supports flexes: { base material, outline material }
+local function flexVersion(path)
+	if not file.Exists("materials/" .. path .. "_zt_f.vmt", "GAME") then return end
+	-- Material() also returns its load time, which the extra brackets drop
+	return { (Material(path .. "_zt_f")), (Material(path .. "_zt_f_ol")) }
+end
+
+---------------------------------------------------------------- models with nothing prepared
+
+local SAVE = "zzztoon_models.json"
+local added = util.JSONToTable(file.Read(SAVE, "DATA") or "") or {}
+for mdl, entry in pairs(added) do if not entry then added[mdl] = nil end end -- saved by an older version
+-- { [model path] = true, or { [material path] = kind picked in the menu } }
+
+local FLAG_ADDITIVE, FLAG_ALPHATEST, FLAG_NOCULL, FLAG_TRANSLUCENT = 128, 256, 8192, 2097152
+
+-- body, skin, hair, face or metal, or nil for parts that are better left alone
+local function kindOf(path)
+	local name = path:match("[^/]*$")
+	for _, word in ipairs({ "brown", "flash", "headphone", "headset", "headband", "headgear", "surface" }) do
+		name = name:gsub(word, "")
+	end
+	for _, word in ipairs({ "eye", "iris", "pupil", "cornea", "lash", "brow", "teeth", "tongue", "mouth", "glass" }) do
+		if name:find(word, 1, true) then return end
+	end
+	if name:find("metal", 1, true) then return "metal" end
+	if name:find("hair", 1, true) then return "hair" end
+	if name:find("face", 1, true) or name:find("head", 1, true) then return "face" end
+	if name:find("skin", 1, true) then return "skin" end
+	return "body"
+end
+
+local function textureName(mat, key)
+	local tex = mat:GetTexture(key)
+	if tex and not tex:IsError() and not (tex.IsErrorTexture and tex:IsErrorTexture()) then return tex:GetName() end
+end
+
+-- The material, its flags and its colour texture, or nothing if it can't be made toon
+local function readSource(path)
+	local src = Material(path)
+	if src:IsError() or not src:GetShader():lower():find("^vertexlitgeneric") then return end
+	local flags = src:GetInt("$flags") or 0
+	local albedo = textureName(src, "$basetexture")
+	if not albedo or bit.band(flags, FLAG_ADDITIVE + FLAG_TRANSLUCENT) ~= 0 then return end
+	return src, flags, albedo
+end
+
+-- Makes toon versions of a normal model material: base, outline and, for faces, the pair with flexes
+local function buildGeneric(path, kind)
+	kind = kind or kindOf(path)
+	if not kind or kind == "original" then return end
+	local src, flags, albedo = readSource(path)
+	if not src then return end
+	local shader = "zzzt_generic" .. kind .. (bit.band(flags, FLAG_ALPHATEST) ~= 0 and "clip" or "")
+
+	local function make(suffix, ps, vs, flex)
+		local kv = {
+			["$pixshader"] = shader .. ps .. "_ps30",
+			["$vertexshader"] = vs .. "_vs30",
+			["$basetexture"] = albedo,
+			["$texture1"] = textureName(src, "$bumpmap") or "zzztoon/generic/flat",
+			["$linearread_texture1"] = 1,
+			["$model"] = 1,
+			["$vertexnormal"] = 1,
+			["$cull"] = (ps == "" and bit.band(flags, FLAG_NOCULL) ~= 0) and 0 or 1,
+			["$depthtest"] = 1,
+			["Proxies"] = { ["ZZZToon"] = { ["generic"] = 1 } },
+		}
+		if not flex then kv["$softwareskin"] = 1 end
+		for _, c in ipairs({ "c0", "c1", "c2", "c3" }) do
+			for _, axis in ipairs({ "x", "y", "z", "w" }) do kv["$" .. c .. "_" .. axis] = 0.5 end
+		end
+		return CreateMaterial("zzztoon_generic_" .. util.CRC(path) .. "_" .. kind .. suffix, "screenspace_general", kv)
+	end
+
+	local base, outline = make("", "", "zzztoon"), make("_ol", "ol", "zzztoon_outline")
+	if kind ~= "face" then return base, outline end
+	return base, outline, { make("_f", "", "zzztoon_flex", true), make("_f_ol", "ol", "zzztoon_flex_outline", true) }
+end
+
+-- For showing eyes and brows through the hair, on prepared models too, or nil:
+-- { hair = { [slot] = material that marks it }, eyes = { [slot] = { whole face or eye part, only what isn't skin } } }
+local function buildSee(list, info, kinds)
+	local see = { hair = {}, eyes = {} }
+	for i, path in ipairs(list) do
+		path = path:gsub("\\", "/"):lower()
+		local name = path:match("[^/]*$")
+		local kind = kinds[path] or kindOf(path)
+		local eyePart = false
+		for _, word in ipairs({ "eye", "iris", "pupil", "lash", "brow" }) do eyePart = eyePart or name:gsub("brown", ""):find(word, 1, true) ~= nil end
+		for _, word in ipairs({ "glass", "patch", "wear", "shadow" }) do eyePart = eyePart and not name:find(word, 1, true) end
+		local isHair = kind == "hair" and info[i - 1]
+		local isEyes = kind == "face" or (eyePart and (not kind or kind == "original"))
+
+		local src, flags, albedo
+		if isHair or isEyes then src, flags, albedo = readSource(path) end
+		if src then
+			local clip = bit.band(flags, FLAG_ALPHATEST) ~= 0 and "clip" or ""
+			-- The face map of a prepared material marks eyes and brows. Other light maps use blue for something else.
+			local flex = info.flex[i - 1]
+			local map = isEyes and flex and textureName(flex[1], "$texture1")
+			if map and not (map:find("_zt_l$") or map:find("/lit_l$")) then map = nil end
+			local function make(suffix, ps, vs)
+				local kv = {
+					["$pixshader"] = ps .. clip .. "_ps30",
+					["$vertexshader"] = vs .. "_vs30",
+					["$basetexture"] = albedo,
+					["$texture1"] = map or "zzztoon/generic/flat",
+					["$linearread_texture1"] = 1,
+					["$model"] = 1,
+					["$vertexnormal"] = 1,
+					["$cull"] = (isHair and bit.band(flags, FLAG_NOCULL) ~= 0) and 0 or 1,
+					["$depthtest"] = 1,
+					["Proxies"] = { ["ZZZToon"] = { ["generic"] = 1 } },
+				}
+				if isHair then kv["$softwareskin"] = 1 end
+				for _, c in ipairs({ "c0", "c1", "c2", "c3" }) do
+					for _, axis in ipairs({ "x", "y", "z", "w" }) do kv["$" .. c .. "_" .. axis] = 0.5 end
+				end
+				return CreateMaterial("zzztoon_see_" .. util.CRC(path) .. suffix, "screenspace_general", kv)
+			end
+			if isHair then
+				see.hair[i - 1] = make("_mark", "zzzt_generichair", "zzztoon_mark")
+			else
+				see.eyes[i - 1] = {
+					make("_all", "zzzt_genericface", "zzztoon_flex_seedepth"),
+					make("_eyes", map and "zzzt_genericfacemap" or "zzzt_genericfacesee", "zzztoon_flex_see")
+				}
+			end
+		end
+	end
+	return next(see.hair) and next(see.eyes) and see or nil
+end
+
+-- Which material slots of this model are toon ones, or false:
+-- { count = n, [slot] = outline material, base = { [slot] = replacement material }, flex = { [slot] = flexVersion } }
+-- A replacement for materials/<path>.vmt lives at materials/zzztoon/<path>.vmt, so the original addon is never touched.
+-- Models without prepared materials are only touched when they were added. Hands pass their wearer's entry as force.
+local function getInfo(ent, force)
+	if ent.ZZZToonInfo then return ent.ZZZToonInfo end
+	local mdl = ent:GetModel()
+	if not mdl then return false end
+	local generic = added[mdl:lower()] or force
+	local key = generic and mdl .. "*" or mdl
+	local info = modelInfo[key]
+	if info or info == false and (not generic or RealTime() < (retryAt[key] or 0)) then return info end
+
+	info = false
+	local list = ent:GetMaterials() or {}
+	for i, path in ipairs(list) do
+		path = path:gsub("\\", "/"):lower()
+		local new = "zzztoon/" .. path
+		if file.Exists("materials/" .. new .. "_zt_ol.vmt", "GAME") then
+			info = info or { count = #list, base = {}, flex = {} }
+			info.base[i - 1] = Material(new)
+			info[i - 1] = Material(new .. "_zt_ol")
+			info.flex[i - 1] = flexVersion(new)
+		elseif file.Exists("materials/" .. path .. "_zt_ol.vmt", "GAME") then
+			info = info or { count = #list, base = {}, flex = {} }
+			info[i - 1] = Material(path .. "_zt_ol")
+			info.flex[i - 1] = flexVersion(path)
+		end
+	end
+	if not info and generic then
+		local kinds = istable(generic) and generic or {}
+		for i, path in ipairs(list) do
+			path = path:gsub("\\", "/"):lower()
+			local base, outline, flex = buildGeneric(path, kinds[path])
+			if base then
+				info = info or { count = #list, base = {}, flex = {}, generic = {} }
+				info.base[i - 1], info[i - 1], info.flex[i - 1] = base, outline, flex
+				table.Add(info.generic, { base, outline })
+				if flex then table.Add(info.generic, flex) end
+			end
+		end
+	end
+	if info then info.see = buildSee(list, info, istable(generic) and generic or {}) end
+	if #list > 0 then modelInfo[key] = info end
+	if not info then retryAt[key] = RealTime() + 2 end
+	return info
+end
+
+-- screenspace_general doesn't write depth by itself, so it's forced on around every draw
+local function beginDraw(info, ent)
+	for _, mat in ipairs(info.generic or {}) do applyFor(mat, ent) end
+	render.OverrideDepthEnable(true, true)
+	for i, mat in pairs(info.base) do render.MaterialOverrideByIndex(i, mat) end
+	if cvFlex:GetBool() then
+		for i, flex in pairs(info.flex) do render.MaterialOverrideByIndex(i, flex[1]) end
+	end
+end
+local function endDraw(info)
+	for i in pairs(info.base) do render.MaterialOverrideByIndex(i) end
+	for i in pairs(info.flex) do render.MaterialOverrideByIndex(i) end
+	render.OverrideDepthEnable(false, false)
+end
+
+local drawing = false
+local begun = setmetatable({}, { __mode = "k" }) -- entities between their Pre and Post hooks
+
+local function drawOutline(ent, info, flags)
+	if drawing or not cvOutline:GetBool() then return end
+	local far = cvOutlineDist:GetFloat()
+	if EyePos():DistToSqr(ent:GetPos()) > far * far then return end
+
+	drawing = true
+	local useFlex = cvFlex:GetBool()
+	for i = 0, info.count - 1 do
+		local flex = useFlex and info.flex[i]
+		render.MaterialOverrideByIndex(i, flex and flex[2] or info[i] or MAT_HIDE)
+	end
+	render.OverrideDepthEnable(true, true)
+	render.CullMode(MATERIAL_CULLMODE_CW) -- show only the inside of the hull
+	ent:DrawModel(flags)
+	render.CullMode(MATERIAL_CULLMODE_CCW)
+	render.OverrideDepthEnable(false, false)
+	for i = 0, info.count - 1 do
+		render.MaterialOverrideByIndex(i)
+	end
+	drawing = false
+end
+
+-- Eyes and brows show through the fringe, like in the game. The stencil keeps it to hair that is actually visible.
+local SEE_DISTANCE = 600
+local SPECIAL_PASS = bit.bor(STUDIO_SHADOWDEPTHTEXTURE or 0, STUDIO_SSAODEPTHTEXTURE or 0)
+
+local function drawSee(ent, info, flags)
+	local see = info.see
+	if drawing or not see or cvSee:GetFloat() <= 0 or not cvFlex:GetBool() then return end
+	if flags and bit.band(flags, SPECIAL_PASS) ~= 0 then return end
+	if EyePos():DistToSqr(ent:GetPos()) > SEE_DISTANCE * SEE_DISTANCE then return end
+	if IsValid(halo.RenderedEntity()) then return end -- halos are using the stencil
+	for _, mat in pairs(see.hair) do applyFor(mat, ent) end
+	local st = getState(ent)
+	-- Only from the front. Worked out per view, as mirrors and water look from somewhere else in the same frame.
+	st.see = math.Clamp((st.headFwd:Dot((EyePos() - st.headPos):GetNormalized()) - 0.2) * 2, 0, 1) * cvSee:GetFloat()
+	if st.see <= 0.01 then return end
+	for _, pair in pairs(see.eyes) do applyFor(pair[1], ent) applyFor(pair[2], ent) end
+
+	drawing = true
+	local function pass(pick)
+		for i = 0, info.count - 1 do
+			render.MaterialOverrideByIndex(i, pick(i) or MAT_HIDE)
+		end
+		ent:DrawModel(flags)
+	end
+
+	render.OverrideDepthEnable(true, false)
+	render.OverrideColorWriteEnable(true, false)
+	render.SetStencilWriteMask(255)
+	render.SetStencilTestMask(255)
+	render.SetStencilReferenceValue(1)
+	render.SetStencilFailOperation(STENCILOPERATION_KEEP)
+	render.SetStencilZFailOperation(STENCILOPERATION_KEEP)
+	render.ClearStencil()
+	render.SetStencilEnable(true)
+
+	-- 1. Mark the visible hair
+	render.SetStencilCompareFunction(STENCILCOMPARISONFUNCTION_ALWAYS)
+	render.SetStencilPassOperation(STENCILOPERATION_REPLACE)
+	pass(function(i) return see.hair[i] end)
+
+	-- 2. There, bring the depth of the whole face in front of the hair, so closed lids still cover the eyes
+	render.SetStencilCompareFunction(STENCILCOMPARISONFUNCTION_EQUAL)
+	render.SetStencilPassOperation(STENCILOPERATION_KEEP)
+	render.OverrideDepthEnable(false, false) -- the engine ignores a new value while the override is on
+	render.OverrideDepthEnable(true, true)
+	pass(function(i) return see.eyes[i] and see.eyes[i][1] end)
+
+	-- 3. Blend the eyes and brows over the hair
+	render.OverrideColorWriteEnable(false, false)
+	render.OverrideBlend(true, BLEND_SRC_ALPHA, BLEND_ONE_MINUS_SRC_ALPHA, BLENDFUNC_ADD)
+	pass(function(i) return see.eyes[i] and see.eyes[i][2] end)
+	render.OverrideBlend(false)
+
+	render.SetStencilCompareFunction(STENCILCOMPARISONFUNCTION_ALWAYS)
+	render.SetStencilEnable(false)
+	render.OverrideDepthEnable(false, false)
+	for i = 0, info.count - 1 do render.MaterialOverrideByIndex(i) end
+	drawing = false
+end
+
+hook.Add("PrePlayerDraw", "ZZZToon", function(ply)
+	if drawing then return end
+	-- Another addon hid the player last time, so PostPlayerDraw never came. Clear those materials by the info they were
+	-- set with: the player may have another model by now, with other slots.
+	local unfinished = begun[ply]
+	if unfinished then
+		begun[ply] = nil
+		endDraw(unfinished)
+	end
+	if not cvEnable:GetBool() then return end
+	local info = getInfo(ply)
+	if info then
+		beginDraw(info, ply)
+		begun[ply] = info
+	end
+end)
+
+hook.Add("PostPlayerDraw", "ZZZToon", function(ply, flags)
+	local info = begun[ply]
+	if drawing or not info then return end
+	begun[ply] = nil
+	endDraw(info)
+	drawOutline(ply, info, flags)
+	drawSee(ply, info, flags)
+end)
+
+hook.Add("PreDrawPlayerHands", "ZZZToon", function(hands)
+	if not IsValid(hands) or not cvEnable:GetBool() then return end
+	local owner = hands:GetOwner()
+	local info = getInfo(hands, IsValid(owner) and added[(owner:GetModel() or ""):lower()])
+	if info then
+		beginDraw(info, hands)
+		begun[hands] = info
+	end
+end)
+hook.Add("PostDrawPlayerHands", "ZZZToon", function(hands)
+	local info = IsValid(hands) and begun[hands]
+	if info then
+		begun[hands] = nil
+		endDraw(info)
+	end
+end)
+
+-- Runs another addon's RenderOverride and shades the model at the moment that calls DrawModel, with whatever bones, position
+-- or clipping it set up. If it doesn't draw the model, nothing is drawn here either.
+local ENTITY = FindMetaTable("Entity")
+local function drawInside(ent, info, flags, other)
+	local drawModel = ENTITY.DrawModel
+	local function hooked(e, f, ...)
+		if e ~= ent then return drawModel(e, f, ...) end
+		ENTITY.DrawModel = drawModel
+		if render.GetBlend() <= 0 then -- hidden, but the toon shaders would show it
+			endDraw(info)
+			drawModel(e, f, ...)
+		else
+			ent.ZZZToonDrawn = FrameNumber()
+			drawModel(e, f, ...)
+			endDraw(info)
+			drawOutline(ent, info, f or flags)
+			drawSee(ent, info, f or flags)
+		end
+		beginDraw(info, ent)
+		ENTITY.DrawModel = hooked
+	end
+
+	ent.ZZZToonBusy = true
+	beginDraw(info, ent)
+	ENTITY.DrawModel = hooked
+	local ok, err = pcall(other, ent, flags) -- an error in there must not leave any of this on
+	ENTITY.DrawModel = drawModel
+	endDraw(info)
+	ent.ZZZToonBusy = nil
+	if not ok then ErrorNoHalt(tostring(err) .. "\n") end
+end
+
+local function renderOverride(self, flags)
+	-- The other addon may call this function in turn
+	if self.ZZZToonBusy then self:DrawModel(flags) return end
+	local info = cvEnable:GetBool() and getInfo(self)
+	local other = self.ZZZToonOther
+	if not info then (other or self.DrawModel)(self, flags) return end
+	if other then drawInside(self, info, flags, other) return end
+	self.ZZZToonDrawn = FrameNumber()
+	beginDraw(info, self)
+	self:DrawModel(flags)
+	endDraw(info)
+	drawOutline(self, info, flags)
+	drawSee(self, info, flags)
+end
+
+-- Props, NPCs, ragdolls
+-- Another addon's RenderOverride keeps running inside ours. Client-only entities that have one are left alone: they are often
+-- hidden bodies of first person addons.
+local function attach(ent)
+	if not IsValid(ent) or ent:IsPlayer() or ent.ZZZToonSkip or ent.RenderOverride == renderOverride or not getInfo(ent) then return end
+	if ent.RenderOverride and ent:EntIndex() <= 0 then return end
+	ent.ZZZToonOther = ent.RenderOverride
+	ent.RenderOverride = renderOverride
+end
+hook.Add("NetworkEntityCreated", "ZZZToon", function(ent) timer.Simple(0, function() attach(ent) end) end)
+hook.Add("CreateClientsideRagdoll", "ZZZToon", function(_, rag) attach(rag) end)
+
+-- Spawned NPCs can get their real model a moment later, and entities can lose their RenderOverride when the server
+-- sends them again, so keep looking.
+timer.Create("ZZZToon", 0.3, 0, function()
+	if not cvEnable:GetBool() then return end
+	for _, ent in ipairs(ents.GetAll()) do
+		attach(ent)
+	end
+end)
+
+---------------------------------------------------------------- adding models
+
+local function say(text)
+	chat.AddText(Color(120, 200, 255), "[ZZZToon] ", color_white, text)
+end
+
+-- entry: nil = off, true = on, or a table of picked kinds
+local function setEntry(mdl, entry)
+	added[mdl] = entry
+	file.Write(SAVE, util.TableToJSON(added, true))
+	modelInfo = {}
+	for _, e in ipairs(ents.GetAll()) do
+		if e.RenderOverride == renderOverride and not e.ZZZToonInfo and not getInfo(e) then e.RenderOverride, e.ZZZToonOther = e.ZZZToonOther, nil end
+		attach(e)
+	end
+end
+
+local drawnBy
+function drawnBy(ent, f)
+	f = f or ent.RenderOverride
+	if not f then return "the game" end
+	if f == renderOverride then return "ZZZToon" .. (ent.ZZZToonOther and " inside " .. drawnBy(ent, ent.ZZZToonOther) or "") end
+	local at = debug.getinfo(f, "S")
+	return at.short_src .. ":" .. at.linedefined
+end
+
+local function setAdded(ent, on)
+	local mdl = ent:GetModel():lower()
+	setEntry(mdl, on or nil)
+	if on and not getInfo(ent) then
+		setEntry(mdl, nil)
+		say(mdl .. " has no materials that work with ZZZToon")
+	else
+		say(mdl .. (on and " added to ZZZToon" or " removed from ZZZToon"))
+		if on and not ent:IsPlayer() and ent.RenderOverride and ent.RenderOverride ~= renderOverride then
+			say("This one stays as it is, because another addon draws it: " .. drawnBy(ent))
+		end
+	end
+end
+
+concommand.Add("zzztoon_add", function()
+	local ply = LocalPlayer()
+	setAdded(ply, not added[ply:GetModel():lower()])
+end, nil, "Turn toon shading on or off for your current player model")
+
+concommand.Add("zzztoon_debug", function()
+	local ent = LocalPlayer():GetEyeTrace().Entity
+	if not IsValid(ent) then say("look at a character first") return end
+	local mdl = ent:GetModel() or "none"
+	local info = getInfo(ent)
+	local parts = 0
+	if info then for i = 0, info.count - 1 do if info[i] then parts = parts + 1 end end end
+	say("class " .. ent:GetClass() .. ", model " .. mdl)
+	say("ticked " .. tostring(added[mdl:lower()] ~= nil) .. (info and not info.generic and " (not needed, it has prepared materials)" or "") .. ", enabled " .. tostring(cvEnable:GetBool())
+		.. ", toon parts " .. parts .. " of " .. #(ent:GetMaterials() or {}))
+	say("drawn by " .. drawnBy(ent) .. ", frames since ZZZToon drew it " .. (ent.ZZZToonDrawn and FrameNumber() - ent.ZZZToonDrawn or "never"))
+	say("material override '" .. ent:GetMaterial() .. "', head bone " .. tostring(ent:LookupBone("ValveBiped.Bip01_Head1")))
+end, nil, "Look at a character that isn't shaded and run this to see why")
+
+properties.Add("zzztoon", {
+	MenuLabel = "ZZZToon shading",
+	Type = "toggle",
+	Order = 1700,
+	Filter = function(_, ent)
+		return IsValid(ent) and ent:GetModel() ~= nil and ent:LookupBone("ValveBiped.Bip01_Head1") ~= nil
+	end,
+	Checked = function(_, ent) return added[ent:GetModel():lower()] ~= nil end,
+	Action = function(_, ent) setAdded(ent, not added[ent:GetModel():lower()]) end
+})
+
+---------------------------------------------------------------- material menu
+
+local KINDS = {
+	{ "body", "Clothes / body" }, { "skin", "Skin" }, { "hair", "Hair" }, { "face", "Face" }, { "metal", "Metal" },
+	{ "original", "Keep original look" }
+}
+local KIND_LABEL = {}
+for _, k in ipairs(KINDS) do KIND_LABEL[k[1]] = k[2] end
+
+local MARK = "zzztoon_mark"
+CreateMaterial(MARK, "UnlitGeneric", { ["$basetexture"] = "vgui/white", ["$color"] = "[1 0.1 0.7]", ["$model"] = 1, ["$nocull"] = 1 })
+
+local menu
+local function openMenu(ent)
+	if IsValid(menu) then menu:Remove() end
+	local current = getInfo(ent)
+	if current and not current.generic then
+		say("This model has its own prepared materials, so there is nothing to pick")
+		return
+	end
+	local mdl = ent:GetModel():lower()
+	local paths = {}
+	for i, path in ipairs(ent:GetMaterials() or {}) do paths[i] = path:gsub("\\", "/"):lower() end
+
+	local frame = vgui.Create("DFrame")
+	menu = frame
+	menu:SetTitle("ZZZToon materials: " .. mdl:match("[^/]*$"))
+	menu:SetSize(math.min(860, ScrW()), math.min(600, ScrH()))
+	menu:SetSizable(true)
+	menu:Center()
+	menu:MakePopup()
+
+	-- Preview in the original materials. Drag turns it, the wheel zooms.
+	local view = vgui.Create("DModelPanel", menu)
+	view:Dock(LEFT)
+	view:SetWide(380)
+	view:SetModel(mdl)
+	local yaw, zoom = 0, 1
+	local mins, maxs = Vector(-16, -16, 0), Vector(16, 16, 72)
+	if IsValid(view.Entity) then
+		view.Entity.ZZZToonSkip = true -- the preview keeps the original materials
+		mins, maxs = view.Entity:GetRenderBounds()
+	end
+	local height = math.max(maxs.z - mins.z, 1)
+	local function aim()
+		-- Zooming in moves towards the head
+		local look = Vector(0, 0, mins.z + height * Lerp(zoom, 0.88, 0.5))
+		view:SetFOV(Lerp(zoom, 10, 34))
+		view:SetLookAt(look)
+		view:SetCamPos(look + Vector(height * 1.35, 0, 0))
+	end
+	aim()
+	function view:DragMousePress() self.dragX = input.GetCursorPos() end
+	function view:DragMouseRelease() self.dragX = nil end
+	function view:OnMouseWheeled(delta)
+		zoom = math.Clamp(zoom - delta * 0.1, 0, 1)
+		aim()
+		return true
+	end
+	function view:LayoutEntity(e)
+		if self.dragX then
+			local x = input.GetCursorPos()
+			yaw = yaw + (x - self.dragX) * 0.5
+			self.dragX = x
+		end
+		e:SetAngles(Angle(0, yaw, 0))
+	end
+	local marked
+	local function mark(slot)
+		if slot == marked or not IsValid(view.Entity) then return end
+		if marked then view.Entity:SetSubMaterial(marked, "") end
+		if slot then view.Entity:SetSubMaterial(slot, "!" .. MARK) end
+		marked = slot
+	end
+
+	local side = vgui.Create("DPanel", menu)
+	side:Dock(FILL)
+	side:DockMargin(6, 0, 0, 0)
+	side:SetPaintBackground(false)
+
+	local on = vgui.Create("DCheckBoxLabel", side)
+	on:Dock(TOP)
+	on:DockMargin(0, 4, 0, 6)
+	on:SetText("Toon shading for this model")
+	on:SetChecked(added[mdl] ~= nil)
+
+	local help = vgui.Create("DLabel", side)
+	help:Dock(TOP)
+	help:DockMargin(0, 0, 0, 6)
+	help:SetWrap(true)
+	help:SetAutoStretchVertical(true)
+	help:SetText("Point at a material to light it up in the preview. Pick Face for everything that moves with expressions.")
+
+	local reset = vgui.Create("DButton", side)
+	reset:Dock(BOTTOM)
+	reset:DockMargin(0, 6, 0, 0)
+	reset:SetText("Set all to automatic")
+
+	local picks = istable(added[mdl]) and table.Copy(added[mdl]) or {}
+	local function save()
+		setEntry(mdl, table.Copy(picks))
+		on:SetChecked(true)
+	end
+	function on:OnChange(checked) setEntry(mdl, checked and table.Copy(picks) or nil) end
+
+	local list = vgui.Create("DScrollPanel", side)
+	list:Dock(FILL)
+	local rows, combos = {}, {}
+	for i, path in ipairs(paths) do
+		local row = vgui.Create("DPanel", list)
+		row:Dock(TOP)
+		row:DockMargin(0, 0, 4, 4)
+		row:DockPadding(8, 3, 4, 3)
+		row:SetTall(30)
+		rows[i - 1] = row
+
+		local works = readSource(path) ~= nil
+		if works then
+			local combo = vgui.Create("DComboBox", row)
+			combo:Dock(RIGHT)
+			combo:SetWide(190)
+			combo:SetSortItems(false)
+			combo:AddChoice("Automatic: " .. KIND_LABEL[kindOf(path) or "original"], "auto", picks[path] == nil)
+			for _, k in ipairs(KINDS) do combo:AddChoice(k[2], k[1], picks[path] == k[1]) end
+			function combo:OnSelect(_, _, kind)
+				picks[path] = kind ~= "auto" and kind or nil
+				if not frame.resetting then save() end
+			end
+			combos[#combos + 1] = combo
+		else
+			local note = vgui.Create("DLabel", row)
+			note:Dock(RIGHT)
+			note:SetWide(190)
+			note:SetDark(true)
+			note:SetText("Can't be changed")
+			note:SetMouseInputEnabled(true)
+			note:SetTooltip("See-through, or uses a special shader. It keeps its original look.")
+		end
+
+		local name = vgui.Create("DLabel", row)
+		name:Dock(FILL)
+		name:SetDark(true)
+		name:SetText(path:match("[^/]*$"))
+		name:SetMouseInputEnabled(true)
+		name:SetTooltip(path)
+	end
+
+	function reset:DoClick()
+		frame.resetting = true
+		for _, combo in ipairs(combos) do combo:ChooseOptionID(1) end
+		frame.resetting = nil
+		if added[mdl] then save() end
+	end
+	function frame:OnRemove()
+		if menu == self then menu = nil end
+	end
+	function side:Think()
+		for slot, row in pairs(rows) do
+			if row:IsHovered() or row:IsChildHovered() then return mark(slot) end
+		end
+		mark(nil)
+	end
+end
+
+concommand.Add("zzztoon_menu", function() openMenu(LocalPlayer()) end, nil, "Pick which materials of your current player model are face, hair, skin and so on")
+
+properties.Add("zzztoon_materials", {
+	MenuLabel = "ZZZToon materials...",
+	Order = 1701,
+	MenuIcon = "icon16/palette.png",
+	Filter = function(_, ent)
+		return IsValid(ent) and ent:GetModel() ~= nil and ent:LookupBone("ValveBiped.Bip01_Head1") ~= nil
+	end,
+	Action = function(_, ent) openMenu(ent) end
+})
+
+---------------------------------------------------------------- self test
+
+-- Puts a citizen with a built-in five-colour test material where you look. Run it again to remove it.
+local testEnt
+concommand.Add("zzztoon_test", function()
+	if IsValid(testEnt) then testEnt:Remove() testEnt = nil return end
+	testEnt = ClientsideModel("models/Humans/Group01/Female_01.mdl")
+	if not IsValid(testEnt) then return end
+	local ply = LocalPlayer()
+	testEnt:SetPos(ply:GetEyeTrace().HitPos)
+	testEnt:SetAngles(Angle(0, ply:EyeAngles().y + 180, 0))
+	local info = { count = #testEnt:GetMaterials(), base = {}, flex = {} }
+	for i = 0, info.count - 1 do
+		info.base[i] = Material("models/zzztoon/test")
+		info[i] = Material("models/zzztoon/test_zt_ol")
+	end
+	testEnt.ZZZToonInfo = info
+	testEnt.RenderOverride = renderOverride
+end)
