@@ -52,6 +52,10 @@ If a part gets the wrong style, right-click and choose **ZZZToon materials...**,
 player model. Pointing at a material lights it up in the preview, and each one can be set to clothes, skin, hair, face,
 metal or its original look. Set everything that moves with expressions to Face.
 
+Very detailed models are skinned on the graphics card instead of the processor, so they don't stall the game. Their eyes don't
+show through the hair. On models with more than 32 materials, only the first 32 are shaded and there are no outlines, as
+the game can't replace more.
+
 If a ticked character isn't shaded, look at it and run `zzztoon_debug` to see what ZZZToon knows about it.
 
 After changing `shader_src`, run `tools/build_generic.py` to rebuild these shaders.
