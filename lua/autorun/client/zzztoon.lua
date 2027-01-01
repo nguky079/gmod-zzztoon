@@ -206,8 +206,45 @@ local function readSource(path)
 	return src, flags, albedo
 end
 
+-- $softwareskin moves every vertex on the CPU and pushes each mesh through the engine's small dynamic vertex buffer, again
+-- for every pass. Very detailed models can stall the game that way, so they use the shaders that skin on the graphics card.
+local MAX_MESH_VERTS, MAX_MODEL_VERTS = 16000, 50000
+
+-- Reads the vertex counts straight from the .mdl, as util.GetModelMeshes would itself take seconds on such a model
+local function isHeavy(mdl)
+	local f = file.Open(mdl, "rb", "GAME")
+	if not f then return false end
+	local size = f:Size()
+	local function long(at)
+		if at < 0 or at + 4 > size then return 0 end
+		f:Seek(at)
+		return f:ReadLong() or 0
+	end
+	local heavy, total = false, 0
+	if long(0) == 0x54534449 then -- "IDST"
+		local parts = long(236)
+		for p = 0, math.min(long(232), 64) - 1 do
+			local part = parts + p * 16
+			local models, largest = part + long(part + 12), 0
+			for m = 0, math.min(long(part + 4), 64) - 1 do
+				local model = models + m * 148
+				local meshes, verts = model + long(model + 76), 0
+				for i = 0, math.min(long(model + 72), 128) - 1 do
+					local n = long(meshes + i * 116 + 8)
+					verts = verts + n
+					heavy = heavy or n > MAX_MESH_VERTS
+				end
+				largest = math.max(largest, verts) -- only one choice of a bodygroup is drawn
+			end
+			total = total + largest
+		end
+	end
+	f:Close()
+	return heavy or total > MAX_MODEL_VERTS
+end
+
 -- Makes toon versions of a normal model material: base, outline and, for faces, the pair with flexes
-local function buildGeneric(path, kind)
+local function buildGeneric(path, kind, heavy)
 	kind = kind or kindOf(path)
 	if not kind or kind == "original" then return end
 	local src, flags, albedo = readSource(path)
@@ -234,6 +271,10 @@ local function buildGeneric(path, kind)
 		return CreateMaterial("zzztoon_generic_" .. util.CRC(path) .. "_" .. kind .. suffix, "screenspace_general", kv)
 	end
 
+	if heavy then
+		local base, outline = make("_f", "", "zzztoon_flex", true), make("_f_ol", "ol", "zzztoon_flex_outline", true)
+		return base, outline, kind == "face" and { base, outline } or nil
+	end
 	local base, outline = make("", "", "zzztoon"), make("_ol", "ol", "zzztoon_outline")
 	if kind ~= "face" then return base, outline end
 	return base, outline, { make("_f", "", "zzztoon_flex", true), make("_f_ol", "ol", "zzztoon_flex_outline", true) }
@@ -293,6 +334,9 @@ local function buildSee(list, info, kinds)
 	return next(see.hair) and next(see.eyes) and see or nil
 end
 
+-- render.MaterialOverrideByIndex only takes slots 0 to 31. Parts past that keep their original look.
+local MAX_SLOTS = 32
+
 -- Which material slots of this model are toon ones, or false:
 -- { count = n, [slot] = outline material, base = { [slot] = replacement material }, flex = { [slot] = flexVersion } }
 -- A replacement for materials/<path>.vmt lives at materials/zzztoon/<path>.vmt, so the original addon is never touched.
@@ -307,7 +351,10 @@ local function getInfo(ent, force)
 	if info or info == false and (not generic or RealTime() < (retryAt[key] or 0)) then return info end
 
 	info = false
-	local list = ent:GetMaterials() or {}
+	local all = ent:GetMaterials() or {}
+	local list = {}
+	for i = 1, math.min(#all, MAX_SLOTS) do list[i] = all[i] end
+	local heavy = false
 	for i, path in ipairs(list) do
 		path = path:gsub("\\", "/"):lower()
 		local new = "zzztoon/" .. path
@@ -324,9 +371,10 @@ local function getInfo(ent, force)
 	end
 	if not info and generic then
 		local kinds = istable(generic) and generic or {}
+		heavy = isHeavy(mdl)
 		for i, path in ipairs(list) do
 			path = path:gsub("\\", "/"):lower()
-			local base, outline, flex = buildGeneric(path, kinds[path])
+			local base, outline, flex = buildGeneric(path, kinds[path], heavy)
 			if base then
 				info = info or { count = #list, base = {}, flex = {}, generic = {} }
 				info.base[i - 1], info[i - 1], info.flex[i - 1] = base, outline, flex
@@ -335,36 +383,67 @@ local function getInfo(ent, force)
 			end
 		end
 	end
-	if info then info.see = buildSee(list, info, istable(generic) and generic or {}) end
+	if info then
+		-- The extra passes hide the slots they don't draw, which isn't possible past the limit
+		info.partial = #all > MAX_SLOTS
+		info.heavy = heavy
+		-- Marking the hair needs $softwareskin
+		if not info.partial and not heavy then info.see = buildSee(list, info, istable(generic) and generic or {}) end
+	end
 	if #list > 0 then modelInfo[key] = info end
 	if not info then retryAt[key] = RealTime() + 2 end
 	return info
 end
 
--- screenspace_general doesn't write depth by itself, so it's forced on around every draw
-local function beginDraw(info, ent)
-	for _, mat in ipairs(info.generic or {}) do applyFor(mat, ent) end
+local ENTITY = FindMetaTable("Entity")
+ENTITY.ZZZToonDrawModel = ENTITY.ZZZToonDrawModel or ENTITY.DrawModel -- kept when this file is reloaded
+local rawDrawModel = ENTITY.ZZZToonDrawModel
+
+-- Material overrides aren't tied to an entity: while they are on, they land on whatever is drawn. So there is only ever one
+-- set, and this is what it's for: { ent, info, extra = an outline or eye pass, early = set from a hook, other = drawInside }
+local active
+
+local function setMaterials(a)
+	local info = a.info
+	-- screenspace_general doesn't write depth by itself, so it's forced on around every draw
 	render.OverrideDepthEnable(true, true)
 	for i, mat in pairs(info.base) do render.MaterialOverrideByIndex(i, mat) end
 	if cvFlex:GetBool() then
 		for i, flex in pairs(info.flex) do render.MaterialOverrideByIndex(i, flex[1]) end
 	end
 end
-local function endDraw(info)
-	for i in pairs(info.base) do render.MaterialOverrideByIndex(i) end
-	for i in pairs(info.flex) do render.MaterialOverrideByIndex(i) end
+
+local function endDraw()
+	if not active then return end
+	active = nil
+	render.MaterialOverrideByIndex() -- all slots
 	render.OverrideDepthEnable(false, false)
 end
 
+-- The materials were left on because another addon stopped our Post hook from running
+local function clearLeak()
+	if not active or active.extra then return end
+	if active.early then active.ent.ZZZToonEarly = false end
+	endDraw()
+end
+
+local function beginDraw(info, ent)
+	clearLeak()
+	for _, mat in ipairs(info.generic or {}) do applyFor(mat, ent) end
+	active = { ent = ent, info = info }
+	setMaterials(active)
+	return active
+end
+
 local drawing = false
-local begun = setmetatable({}, { __mode = "k" }) -- entities between their Pre and Post hooks
 
 local function drawOutline(ent, info, flags)
-	if drawing or not cvOutline:GetBool() then return end
+	if drawing or info.partial or not cvOutline:GetBool() then return end
 	local far = cvOutlineDist:GetFloat()
 	if EyePos():DistToSqr(ent:GetPos()) > far * far then return end
 
 	drawing = true
+	active = { ent = ent, info = info, extra = true }
 	local useFlex = cvFlex:GetBool()
 	for i = 0, info.count - 1 do
 		local flex = useFlex and info.flex[i]
@@ -374,10 +453,7 @@ local function drawOutline(ent, info, flags)
 	render.CullMode(MATERIAL_CULLMODE_CW) -- show only the inside of the hull
 	ent:DrawModel(flags)
 	render.CullMode(MATERIAL_CULLMODE_CCW)
-	render.OverrideDepthEnable(false, false)
-	for i = 0, info.count - 1 do
-		render.MaterialOverrideByIndex(i)
-	end
+	endDraw()
 	drawing = false
 end
 
@@ -399,6 +475,7 @@ local function drawSee(ent, info, flags)
 	for _, pair in pairs(see.eyes) do applyFor(pair[1], ent) applyFor(pair[2], ent) end
 
 	drawing = true
+	active = { ent = ent, info = info, extra = true }
 	local function pass(pick)
 		for i = 0, info.count - 1 do
 			render.MaterialOverrideByIndex(i, pick(i) or MAT_HIDE)
@@ -436,82 +513,126 @@ local function drawSee(ent, info, flags)
 
 	render.SetStencilCompareFunction(STENCILCOMPARISONFUNCTION_ALWAYS)
 	render.SetStencilEnable(false)
-	render.OverrideDepthEnable(false, false)
-	for i = 0, info.count - 1 do render.MaterialOverrideByIndex(i) end
+	endDraw()
 	drawing = false
 end
 
-hook.Add("PrePlayerDraw", "ZZZToon", function(ply)
-	if drawing then return end
-	-- Another addon hid the player last time, so PostPlayerDraw never came. Clear those materials by the info they were
-	-- set with: the player may have another model by now, with other slots.
-	local unfinished = begun[ply]
-	if unfinished then
-		begun[ply] = nil
-		endDraw(unfinished)
+-- Another addon's hook can hide a player after ours has run, and then nothing tells us. The gamemode's own function runs
+-- after every hook and only if none of them returned anything, so the materials are set there.
+local function preDraw(ent, force)
+	if drawing or not IsValid(ent) or not cvEnable:GetBool() then return end
+	local info = getInfo(ent, force)
+	if info then return beginDraw(info, ent) end
+end
+
+-- Returns what to draw the extra passes with
+local function postDraw(ent, force)
+	if drawing or not IsValid(ent) then return end
+	if active and active.ent == ent and not active.extra then
+		local info = active.info
+		endDraw()
+		return info
 	end
-	if not cvEnable:GetBool() then return end
-	local info = getInfo(ply)
-	if info then
-		beginDraw(info, ply)
-		begun[ply] = info
+	-- Drawn without the gamemode's function: some hook returned false. Use our hook for this one, until that goes wrong.
+	if ent.ZZZToonEarly == nil and cvEnable:GetBool() and getInfo(ent, force) then ent.ZZZToonEarly = true end
+end
+
+local function handsForce(hands)
+	local owner = IsValid(hands) and hands:GetOwner()
+	return IsValid(owner) and added[(owner:GetModel() or ""):lower()] or nil
+end
+
+local PRE = {
+	PrePlayerDraw = function(ply) return preDraw(ply) end,
+	PreDrawPlayerHands = function(hands) return preDraw(hands, handsForce(hands)) end
+}
+for name, start in pairs(PRE) do
+	hook.Add(name, "ZZZToon", function(ent)
+		if not IsValid(ent) or not ent.ZZZToonEarly then return end
+		local a = start(ent)
+		if a then a.early = true end
+	end)
+end
+
+local function wrapGamemode()
+	local gm = GAMEMODE
+	if not gm then return end
+	gm.ZZZToonOld = gm.ZZZToonOld or {}
+	for name, start in pairs(PRE) do
+		local old = gm.ZZZToonOld[name]
+		if old == nil then
+			old = gm[name] or false
+			gm.ZZZToonOld[name] = old
+		end
+		gm[name] = function(self, ent, ...)
+			local hide
+			if old then hide = old(self, ent, ...) end
+			if not hide and not (active and active.ent == ent) then start(ent) end
+			return hide
+		end
 	end
-end)
+end
+hook.Add("Initialize", "ZZZToon", wrapGamemode)
+wrapGamemode() -- when this file is reloaded
 
 hook.Add("PostPlayerDraw", "ZZZToon", function(ply, flags)
-	local info = begun[ply]
-	if drawing or not info then return end
-	begun[ply] = nil
-	endDraw(info)
+	local info = postDraw(ply)
+	if not info then return end
 	drawOutline(ply, info, flags)
 	drawSee(ply, info, flags)
 end)
+hook.Add("PostDrawPlayerHands", "ZZZToon", function(hands) postDraw(hands, handsForce(hands)) end)
 
-hook.Add("PreDrawPlayerHands", "ZZZToon", function(hands)
-	if not IsValid(hands) or not cvEnable:GetBool() then return end
-	local owner = hands:GetOwner()
-	local info = getInfo(hands, IsValid(owner) and added[(owner:GetModel() or ""):lower()])
-	if info then
-		beginDraw(info, hands)
-		begun[hands] = info
-	end
-end)
-hook.Add("PostDrawPlayerHands", "ZZZToon", function(hands)
-	local info = IsValid(hands) and begun[hands]
-	if info then
-		begun[hands] = nil
-		endDraw(info)
-	end
-end)
+-- If a Post hook was skipped anyway, don't let the materials reach the next stage of the frame
+for _, name in ipairs({ "PreRender", "PreDrawOpaqueRenderables", "PostDrawOpaqueRenderables", "PreDrawTranslucentRenderables",
+	"PostDrawTranslucentRenderables", "PreDrawViewModels", "PreDrawHUD" }) do
+	hook.Add(name, "ZZZToon", function() clearLeak() end)
+end
 
--- Runs another addon's RenderOverride and shades the model at the moment that calls DrawModel, with whatever bones, position
--- or clipping it set up. If it doesn't draw the model, nothing is drawn here either.
-local ENTITY = FindMetaTable("Entity")
-local function drawInside(ent, info, flags, other)
-	local drawModel = ENTITY.DrawModel
-	local function hooked(e, f, ...)
-		if e ~= ent then return drawModel(e, f, ...) end
-		ENTITY.DrawModel = drawModel
-		if render.GetBlend() <= 0 then -- hidden, but the toon shaders would show it
-			endDraw(info)
-			drawModel(e, f, ...)
-		else
-			ent.ZZZToonDrawn = FrameNumber()
-			drawModel(e, f, ...)
-			endDraw(info)
-			drawOutline(ent, info, f or flags)
-			drawSee(ent, info, f or flags)
+-- Hats, weapons and other things that addons draw from inside a player's hooks or a RenderOverride must not get the
+-- character's materials, so those are taken off around them.
+function ENTITY.DrawModel(ent, flags, ...)
+	local a = active
+	if not a then return rawDrawModel(ent, flags, ...) end
+	if ent ~= a.ent then
+		if a.extra then return end -- it was already drawn with the normal pass
+		endDraw()
+		rawDrawModel(ent, flags, ...)
+		if IsValid(a.ent) then
+			active = a
+			setMaterials(a)
 		end
-		beginDraw(info, ent)
-		ENTITY.DrawModel = hooked
+		return
 	end
+	if not a.other then return rawDrawModel(ent, flags, ...) end
 
+	-- Another addon's RenderOverride draws its model
+	local info = a.info
+	if render.GetBlend() <= 0 then -- hidden, but the toon shaders would show it
+		endDraw()
+		rawDrawModel(ent, flags, ...)
+	else
+		ent.ZZZToonDrawn = FrameNumber()
+		a.other = nil
+		rawDrawModel(ent, flags, ...)
+		endDraw()
+		drawOutline(ent, info, flags or a.flags)
+		drawSee(ent, info, flags or a.flags)
+	end
+	a = beginDraw(info, ent)
+	a.other, a.flags = true, flags
+end
+
+-- Runs another addon's RenderOverride. The model is shaded at the moment that calls DrawModel, with whatever bones, position
+-- or clipping it set up. If it doesn't draw the model, nothing is drawn here either.
+local function drawInside(ent, info, flags, other)
 	ent.ZZZToonBusy = true
-	beginDraw(info, ent)
-	ENTITY.DrawModel = hooked
+	if info then
+		local a = beginDraw(info, ent)
+		a.other, a.flags = true, flags
+	end
 	local ok, err = pcall(other, ent, flags) -- an error in there must not leave any of this on
-	ENTITY.DrawModel = drawModel
-	endDraw(info)
+	if info then endDraw() end
 	ent.ZZZToonBusy = nil
 	if not ok then ErrorNoHalt(tostring(err) .. "\n") end
 end
@@ -521,12 +642,13 @@ local function renderOverride(self, flags)
 	if self.ZZZToonBusy then self:DrawModel(flags) return end
 	local info = cvEnable:GetBool() and getInfo(self)
 	local other = self.ZZZToonOther
-	if not info then (other or self.DrawModel)(self, flags) return end
+	-- Also without toon materials: the other addon's function may call this one, and they'd go round forever
 	if other then drawInside(self, info, flags, other) return end
+	if not info then self:DrawModel(flags) return end
 	self.ZZZToonDrawn = FrameNumber()
 	beginDraw(info, self)
 	self:DrawModel(flags)
-	endDraw(info)
+	endDraw()
 	drawOutline(self, info, flags)
 	drawSee(self, info, flags)
 end
@@ -562,7 +684,10 @@ end
 local function setEntry(mdl, entry)
 	added[mdl] = entry
 	file.Write(SAVE, util.TableToJSON(added, true))
-	modelInfo = {}
+	-- Only what depends on the ticked models. Looking up prepared materials for everything on the map again is slow.
+	for key in pairs(modelInfo) do
+		if key:sub(-1) == "*" then modelInfo[key], retryAt[key] = nil, nil end
+	end
 	for _, e in ipairs(ents.GetAll()) do
 		if e.RenderOverride == renderOverride and not e.ZZZToonInfo and not getInfo(e) then e.RenderOverride, e.ZZZToonOther = e.ZZZToonOther, nil end
 		attach(e)
@@ -607,6 +732,8 @@ concommand.Add("zzztoon_debug", function()
 	say("class " .. ent:GetClass() .. ", model " .. mdl)
 	say("ticked " .. tostring(added[mdl:lower()] ~= nil) .. (info and not info.generic and " (not needed, it has prepared materials)" or "") .. ", enabled " .. tostring(cvEnable:GetBool())
 		.. ", toon parts " .. parts .. " of " .. #(ent:GetMaterials() or {}))
+	if info and info.heavy then say("very detailed model, skinned on the graphics card: no eyes through hair") end
+	if info and info.partial then say("more than " .. MAX_SLOTS .. " materials: the rest keep their look, and there are no outlines") end
 	say("drawn by " .. drawnBy(ent) .. ", frames since ZZZToon drew it " .. (ent.ZZZToonDrawn and FrameNumber() - ent.ZZZToonDrawn or "never"))
 	say("material override '" .. ent:GetMaterial() .. "', head bone " .. tostring(ent:LookupBone("ValveBiped.Bip01_Head1")))
 end, nil, "Look at a character that isn't shaded and run this to see why")
@@ -736,9 +863,9 @@ local function openMenu(ent)
 		row:DockMargin(0, 0, 4, 4)
 		row:DockPadding(8, 3, 4, 3)
 		row:SetTall(30)
-		rows[i - 1] = row
+		if i <= MAX_SLOTS then rows[i - 1] = row end
 
-		local works = readSource(path) ~= nil
+		local works = i <= MAX_SLOTS and readSource(path) ~= nil
 		if works then
 			local combo = vgui.Create("DComboBox", row)
 			combo:Dock(RIGHT)
@@ -758,7 +885,8 @@ local function openMenu(ent)
 			note:SetDark(true)
 			note:SetText("Can't be changed")
 			note:SetMouseInputEnabled(true)
-			note:SetTooltip("See-through, or uses a special shader. It keeps its original look.")
+			note:SetTooltip(i > MAX_SLOTS and "The game can only replace the first " .. MAX_SLOTS .. " materials of a model."
+				or "See-through, or uses a special shader. It keeps its original look.")
 		end
 
 		local name = vgui.Create("DLabel", row)
