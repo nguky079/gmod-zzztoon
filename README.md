@@ -52,8 +52,7 @@ If a part gets the wrong style, right-click and choose **ZZZToon materials...**,
 player model. Pointing at a material lights it up in the preview, and each one can be set to clothes, skin, hair, face,
 metal or its original look. Set everything that moves with expressions to Face.
 
-Very detailed models are skinned on the graphics card instead of the processor, so they don't stall the game. Their eyes don't
-show through the hair. On models with more than 32 materials, only the first 32 are shaded and there are no outlines, as
+On very detailed models the eyes don't show through the hair, as that could stall the game. On models with more than 32 materials, only the first 32 are shaded and there are no outlines, as
 the game can't replace more.
 
 If a ticked character isn't shaded, look at it and run `zzztoon_debug` to see what ZZZToon knows about it.
@@ -104,12 +103,21 @@ python tools/convert_port.py "C:/my_port/materials/models/someone/character" --p
 | `zzztoon_enable` | 1 | Swap ported characters to toon materials, 0 = the original look |
 | `zzztoon_flex` | 1 | Face flexes, 0 = static face |
 | `zzztoon_eyes_through_hair` | 0.6 | How strongly eyes and brows show through the hair, 0 = off. Needs `zzztoon_flex 1` |
+| `zzztoon_eyes_max` | 1 | How many characters show their eyes through the hair at once, nearest first. Each costs three extra passes |
 | `zzztoon_rim` | 1 | Rim light strength |
 | `zzztoon_map_light` | 0.6 | How much the map's light affects the character, 0 = studio light |
 | `zzztoon_min_light` | 0.35 | Darkest the key light may get |
 | `zzztoon_light_yaw` | -1 | Fixed light direction in degrees, -1 = follow the map |
 | `zzztoon_outline` | 1 | Outlines on or off |
-| `zzztoon_outline_distance` | 1500 | Where outlines stop, in units |
+| `zzztoon_outline_distance` | 1500 | Where outlines stop, in units. They always stop where they get too thin to see, about 600 units at 1080p, and are left out of water reflections |
+| `zzztoon_gpu_skinning` | 1 | Move the model on the graphics card, 0 = on the processor. Which is faster depends on your computer. Try 0 if a body part looks broken |
+
+To see what each part costs, turn vsync off, look at your characters and run `zzztoon_bench`, then close the console and keep
+still for a minute. It tries every setting in the same scene, reports the frame times and what was drawn in chat and the
+console, and puts your settings back. `zzztoon_draws` only lists how often each character is drawn and which scripts
+are behind it, the one that started it first. That takes two seconds.
+
+If the game still runs slowly, `zzztoon_eyes_through_hair 0` saves the most near characters (three extra passes), then `zzztoon_outline 0` (one extra pass).
 
 Outline width is `ZT_OUTLINE_SCALE` in `shader_src/zzztoon_vs.h` (1.0 = the game's width). Convert again after changing it.
 
