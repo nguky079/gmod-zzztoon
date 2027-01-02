@@ -564,13 +564,19 @@ local SPECIAL_PASS = bit.bor(STUDIO_SHADOWDEPTHTEXTURE or 0, STUDIO_SSAODEPTHTEX
 -- A model with see-through parts is drawn twice, and the second time the engine leaves out everything solid
 local TWO_PASS, SEE_THROUGH = STUDIO_TWOPASS or 8, STUDIO_TRANSPARENCY or 0x80000000
 local function isSeeThroughHalf(flags) return flags and bit.band(flags, TWO_PASS) ~= 0 and bit.band(flags, SEE_THROUGH) ~= 0 end
-local function needsExtras(flags) return not (flags and bit.band(flags, SPECIAL_PASS) ~= 0) and not isSeeThroughHalf(flags) end
+-- Before drawing something attached to a character, such as a held weapon, the engine "draws" the character with no flags set.
+-- That only updates its bones and shows nothing.
+local RENDER = STUDIO_RENDER or 1
+local function isBonesOnly(flags) return flags and bit.band(flags, RENDER) == 0 end
+local function needsExtras(flags)
+	return not flags or not isBonesOnly(flags) and bit.band(flags, SPECIAL_PASS) == 0 and not isSeeThroughHalf(flags)
+end
 -- Blood and bullet holes belong to the normal draw only
-local function extraFlags(flags) return bit.bor(flags or STUDIO_RENDER or 1, STUDIO_SKIP_DECALS or 0) end
+local function extraFlags(flags) return bit.bor(flags or RENDER, STUDIO_SKIP_DECALS or 0) end
 
 local function countNormal(ent, flags)
 	if not counting then return end
-	local kind = isSeeThroughHalf(flags) and "see-through half" or needsExtras(flags) and "normal" or "depth pass"
+	local kind = isBonesOnly(flags) and "bones only" or isSeeThroughHalf(flags) and "see-through half" or needsExtras(flags) and "normal" or "depth pass"
 	countDraw(ent, string.format("%s [%s] by %s", kind, flags and bit.tohex(flags) or "no flags", drawCaller()))
 end
 
