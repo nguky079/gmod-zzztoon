@@ -499,6 +499,7 @@ local rawDrawModel = ENTITY.ZZZToonDrawModel
 -- Material overrides aren't tied to an entity: while they are on, they land on whatever is drawn. So there is only ever one
 -- set, and this is what it's for: { ent, info, extra = an outline or eye pass, early = set from a hook, other = drawInside }
 local active
+local passes = 0 -- how often a character was drawn, for zzztoon_bench
 
 local function setMaterials(a)
 	local info = a.info
@@ -527,6 +528,7 @@ end
 
 local function beginDraw(info, ent)
 	clearLeak()
+	passes = passes + 1
 	active = { ent = ent, info = info }
 	setMaterials(active)
 	return active
@@ -560,6 +562,7 @@ local function drawOutline(ent, info, flags)
 		render.MaterialOverrideByIndex(i, flex and flex[2] or info[i] or MAT_HIDE)
 	end
 	render.OverrideDepthEnable(true, true)
+	passes = passes + 1
 	render.CullMode(MATERIAL_CULLMODE_CW) -- show only the inside of the hull
 	ent:DrawModel(flags)
 	render.CullMode(MATERIAL_CULLMODE_CCW)
@@ -592,6 +595,7 @@ local function drawSee(ent, info, flags)
 		for i = 0, info.count - 1 do
 			render.MaterialOverrideByIndex(i, pick(i) or MAT_HIDE)
 		end
+		passes = passes + 1
 		ent:DrawModel(flags)
 	end
 
@@ -1065,3 +1069,64 @@ concommand.Add("zzztoon_test", function()
 	testEnt.ZZZToonInfo = info
 	testEnt.RenderOverride = renderOverride
 end)
+
+---------------------------------------------------------------- benchmark
+
+-- Measures what each part costs in the scene you are looking at. Frame rates from different sessions can't be compared, as the
+-- rest of the game changes them too, so this goes through all settings in a row, twice.
+local BENCH = {
+	{ "off", { enable = 0 } },
+	{ "toon materials only", { enable = 1, outline = 0, eyes_through_hair = 0, gpu_skinning = 1 } },
+	{ "+ outline", { enable = 1, outline = 1, eyes_through_hair = 0, gpu_skinning = 1 } },
+	{ "+ outline and eyes through hair", { enable = 1, outline = 1, eyes_through_hair = 0.6, gpu_skinning = 1 } },
+	{ "the same, skinned on the processor", { enable = 1, outline = 1, eyes_through_hair = 0.6, gpu_skinning = 0 } }
+}
+local BENCH_CVARS = { enable = cvEnable, outline = cvOutline, eyes_through_hair = cvSee, gpu_skinning = cvGpu }
+local SETTLE, MEASURE = 1, 3
+local bench
+
+local function stopBench()
+	if not bench then return end
+	for name, value in pairs(bench.saved) do BENCH_CVARS[name]:SetString(value) end
+	bench = nil
+	hook.Remove("PreRender", "ZZZToonBench")
+	hook.Remove("ShutDown", "ZZZToonBench")
+end
+
+local function benchStep()
+	local b, now = bench, SysTime()
+	if b.start and now >= b.start then
+		if not b.from then b.from, b.frames, b.passes = now, 0, passes return end
+		b.frames = b.frames + 1
+		if now - b.from < MEASURE then return end
+		local sum = b.sums[b.at]
+		sum.time, sum.frames, sum.passes = sum.time + now - b.from, sum.frames + b.frames, sum.passes + passes - b.passes
+	elseif b.start then
+		return
+	end
+
+	b.step = b.step + 1
+	if b.step > #BENCH * 2 then
+		stopBench()
+		local off = b.sums[1].time / b.sums[1].frames * 1000
+		for i, row in ipairs(BENCH) do
+			local sum = b.sums[i]
+			local ms = sum.time / sum.frames * 1000
+			say(string.format("%s: %.2f ms (%.0f fps), %+.2f ms, %.1f passes", row[1], ms, 1000 / ms, ms - off, sum.passes / sum.frames))
+		end
+		return
+	end
+	b.at = (b.step - 1) % #BENCH + 1
+	for name, value in pairs(BENCH[b.at][2]) do BENCH_CVARS[name]:SetString(tostring(value)) end
+	b.start, b.from = now + SETTLE, nil
+end
+
+concommand.Add("zzztoon_bench", function()
+	if bench then stopBench() say("stopped") return end
+	bench = { step = 0, saved = {}, sums = {} }
+	for name, cv in pairs(BENCH_CVARS) do bench.saved[name] = cv:GetString() end
+	for i = 1, #BENCH do bench.sums[i] = { time = 0, frames = 0, passes = 0 } end
+	say("measuring for " .. #BENCH * 2 * (SETTLE + MEASURE) .. " seconds. Look at your characters, close the console and don't move.")
+	hook.Add("PreRender", "ZZZToonBench", benchStep)
+	hook.Add("ShutDown", "ZZZToonBench", stopBench) -- the settings are saved when the game closes
+end, nil, "Measure what each part of ZZZToon costs in the scene you are looking at")

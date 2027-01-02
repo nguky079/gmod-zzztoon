@@ -111,6 +111,9 @@ python tools/convert_port.py "C:/my_port/materials/models/someone/character" --p
 | `zzztoon_outline_distance` | 1500 | Where outlines stop, in units. They always stop where they get too thin to see, about 600 units at 1080p |
 | `zzztoon_gpu_skinning` | 1 | Move the model on the graphics card, 0 = on the processor, which is much slower. Try 0 if a body part looks broken |
 
+To see what each part costs, turn vsync off, look at your characters and run `zzztoon_bench`, then close the console and keep
+still for 40 seconds. It tries every setting in the same scene, reports the frame times in chat and puts your settings back.
+
 If the game still runs slowly, `zzztoon_eyes_through_hair 0` saves the most near characters (three extra passes within 400
 units), then `zzztoon_outline 0` (one extra pass).
 
