@@ -6,10 +6,11 @@ local cvFlex = CreateClientConVar("zzztoon_flex", "1", true, false, "Face flexes
 local cvOutline = CreateClientConVar("zzztoon_outline", "1", true, false, "Draw toon outlines")
 local cvOutlineDist = CreateClientConVar("zzztoon_outline_distance", "1500", true, false, "Outlines stop past this distance (units)")
 local cvSee = CreateClientConVar("zzztoon_eyes_through_hair", "0.6", true, false, "How strongly eyes and brows show through the hair, 0 = off", 0, 1)
+local cvSeeMax = CreateClientConVar("zzztoon_eyes_max", "1", true, false, "How many characters show their eyes through the hair at once, nearest first", 0, 32)
 local cvRim = CreateClientConVar("zzztoon_rim", "1", true, false, "Rim light strength, 1 = the game's value", 0, 4)
 local cvMap = CreateClientConVar("zzztoon_map_light", "0.6", true, false, "How much map lighting affects the character, 0 = studio light", 0, 1)
 local cvMin = CreateClientConVar("zzztoon_min_light", "0.35", true, false, "Darkest the key light may get", 0, 1)
-local cvGpu = CreateClientConVar("zzztoon_gpu_skinning", "1", true, false, "Move vertices on the graphics card, 0 = on the processor (much slower)")
+local cvGpu = CreateClientConVar("zzztoon_gpu_skinning", "1", true, false, "Move vertices on the graphics card, 0 = on the processor")
 local cvYaw = CreateClientConVar("zzztoon_light_yaw", "-1", true, false, "Fixed light yaw in degrees, -1 = follow the map", -1, 360)
 
 local AMBIENT = Vector(0.18039, 0.19216, 0.2)
@@ -499,7 +500,15 @@ local rawDrawModel = ENTITY.ZZZToonDrawModel
 -- Material overrides aren't tied to an entity: while they are on, they land on whatever is drawn. So there is only ever one
 -- set, and this is what it's for: { ent, info, extra = an outline or eye pass, early = set from a hook, other = drawInside }
 local active
-local passes = 0 -- how often a character was drawn, for zzztoon_bench
+
+-- For zzztoon_bench: { [entity] = { [kind of draw] = count } } while it runs
+local drawStats
+local function countDraw(ent, kind)
+	if not drawStats then return end
+	local t = drawStats[ent] or {}
+	drawStats[ent] = t
+	t[kind] = (t[kind] or 0) + 1
+end
 
 local function setMaterials(a)
 	local info = a.info
@@ -528,7 +537,6 @@ end
 
 local function beginDraw(info, ent)
 	clearLeak()
-	passes = passes + 1
 	active = { ent = ent, info = info }
 	setMaterials(active)
 	return active
@@ -538,7 +546,17 @@ local drawing = false
 
 -- Shadow maps and the like only need the character itself
 local SPECIAL_PASS = bit.bor(STUDIO_SHADOWDEPTHTEXTURE or 0, STUDIO_SSAODEPTHTEXTURE or 0)
-local function isSpecial(flags) return flags and bit.band(flags, SPECIAL_PASS) ~= 0 end
+-- A model with see-through parts is drawn twice, and the second time the engine leaves out everything solid
+local TWO_PASS, SEE_THROUGH = STUDIO_TWOPASS or 8, STUDIO_TRANSPARENCY or 0x80000000
+local function isSeeThroughHalf(flags) return flags and bit.band(flags, TWO_PASS) ~= 0 and bit.band(flags, SEE_THROUGH) ~= 0 end
+local function needsExtras(flags) return not (flags and bit.band(flags, SPECIAL_PASS) ~= 0) and not isSeeThroughHalf(flags) end
+-- Blood and bullet holes belong to the normal draw only
+local function extraFlags(flags) return bit.bor(flags or STUDIO_RENDER or 1, STUDIO_SKIP_DECALS or 0) end
+
+local function countNormal(ent, flags)
+	if not drawStats then return end
+	countDraw(ent, isSeeThroughHalf(flags) and "see-through half" or needsExtras(flags) and "normal" or "shadow map")
+end
 
 -- An outline is about 0.08 units wide, see ZT_OUTLINE_SCALE. Past this distance that is less than a tenth of a pixel, so the
 -- character would be drawn twice for nothing. Scopes and high resolutions move it further out.
@@ -549,7 +567,7 @@ hook.Add("PreDrawOpaqueRenderables", "ZZZToonOutline", function()
 end)
 
 local function drawOutline(ent, info, flags)
-	if drawing or info.partial or not cvOutline:GetBool() or isSpecial(flags) then return end
+	if drawing or info.partial or not cvOutline:GetBool() or not needsExtras(flags) then return end
 	local far = math.min(cvOutlineDist:GetFloat(), outlineLimit)
 	if EyePos():DistToSqr(ent:GetPos()) > far * far then return end
 
@@ -562,29 +580,48 @@ local function drawOutline(ent, info, flags)
 		render.MaterialOverrideByIndex(i, flex and flex[2] or info[i] or MAT_HIDE)
 	end
 	render.OverrideDepthEnable(true, true)
-	passes = passes + 1
+	countDraw(ent, "outline")
 	render.CullMode(MATERIAL_CULLMODE_CW) -- show only the inside of the hull
-	ent:DrawModel(flags)
+	ent:DrawModel(extraFlags(flags))
 	render.CullMode(MATERIAL_CULLMODE_CCW)
 	endDraw()
 	drawing = false
 end
 
 -- Eyes and brows show through the fringe, like in the game. The stencil keeps it to hair that is actually visible.
--- That takes three more passes, so it fades out where eyes get too small to notice.
-local SEE_FADE, SEE_DISTANCE = 300, 400
+-- That takes three more passes, so it fades out where eyes get too small to notice and only the nearest characters get it.
+local SEE_DISTANCE = 400
+
+-- [state] = distance, for everyone who could have shown their eyes in the last frame
+local seeNear = {}
+hook.Add("PreRender", "ZZZToonEyes", function()
+	if not next(seeNear) then return end
+	local order = {}
+	for st in pairs(seeNear) do order[#order + 1] = st end
+	table.sort(order, function(a, b) return seeNear[a] < seeNear[b] end)
+	local max, step = cvSeeMax:GetInt(), RealFrameTime() * 4
+	for i, st in ipairs(order) do
+		-- Fades, so it doesn't jump from one character to the other
+		st.seeFade = math.Clamp((st.seeFade or 0) + (i <= max and step or -step), 0, 1)
+	end
+	seeNear = {}
+end)
 
 local function drawSee(ent, info, flags)
 	local see = info.see
 	if drawing or not see or cvSee:GetFloat() <= 0 or not cvFlex:GetBool() then return end
-	if isSpecial(flags) then return end
+	if not needsExtras(flags) then return end
 	local distance = EyePos():Distance(ent:GetPos())
-	if distance >= SEE_DISTANCE then return end
+	local far = math.min(SEE_DISTANCE, outlineLimit * 0.66) -- nearer in small views, such as reflections
+	if distance >= far then return end
 	if IsValid(halo.RenderedEntity()) then return end -- halos are using the stencil
 	local st = getValues(ent)
 	-- Only from the front. Worked out per view, as mirrors and water look from somewhere else in the same frame.
 	local opacity = math.Clamp((st.headFwd:Dot((EyePos() - st.headPos):GetNormalized()) - 0.2) * 2, 0, 1) * cvSee:GetFloat()
-		* math.Clamp((SEE_DISTANCE - distance) / (SEE_DISTANCE - SEE_FADE), 0, 1)
+		* math.Clamp((far - distance) / (far * 0.25), 0, 1)
+	if opacity <= 0.01 then return end
+	seeNear[st] = math.min(seeNear[st] or math.huge, distance)
+	opacity = opacity * (st.seeFade or 0)
 	if opacity <= 0.01 then return end
 	st.values[SEE] = opacity
 	writeAll(see.write, st)
@@ -595,9 +632,10 @@ local function drawSee(ent, info, flags)
 		for i = 0, info.count - 1 do
 			render.MaterialOverrideByIndex(i, pick(i) or MAT_HIDE)
 		end
-		passes = passes + 1
+		countDraw(ent, "eyes")
 		ent:DrawModel(flags)
 	end
+	flags = extraFlags(flags)
 
 	render.OverrideDepthEnable(true, false)
 	render.OverrideColorWriteEnable(true, false)
@@ -635,10 +673,13 @@ end
 
 -- Another addon's hook can hide a player after ours has run, and then nothing tells us. The gamemode's own function runs
 -- after every hook and only if none of them returned anything, so the materials are set there.
-local function preDraw(ent, force)
+local function preDraw(ent, force, flags)
 	if drawing or not IsValid(ent) or not cvEnable:GetBool() then return end
 	local info = getInfo(ent, force)
-	if info then return beginDraw(info, ent) end
+	if info then
+		countNormal(ent, flags)
+		return beginDraw(info, ent)
+	end
 end
 
 -- Returns what to draw the extra passes with
@@ -659,13 +700,13 @@ local function handsForce(hands)
 end
 
 local PRE = {
-	PrePlayerDraw = function(ply) return preDraw(ply) end,
+	PrePlayerDraw = function(ply, flags) return preDraw(ply, nil, flags) end,
 	PreDrawPlayerHands = function(hands) return preDraw(hands, handsForce(hands)) end
 }
 for name, start in pairs(PRE) do
-	hook.Add(name, "ZZZToon", function(ent)
+	hook.Add(name, "ZZZToon", function(ent, flags)
 		if not IsValid(ent) or not ent.ZZZToonEarly then return end
-		local a = start(ent)
+		local a = start(ent, flags)
 		if a then a.early = true end
 	end)
 end
@@ -683,7 +724,7 @@ local function wrapGamemode()
 		gm[name] = function(self, ent, ...)
 			local hide
 			if old then hide = old(self, ent, ...) end
-			if not hide and not (active and active.ent == ent) then start(ent) end
+			if not hide and not (active and active.ent == ent) then start(ent, ...) end
 			return hide
 		end
 	end
@@ -730,6 +771,7 @@ function ENTITY.DrawModel(ent, flags, ...)
 	else
 		ent.ZZZToonDrawn = FrameNumber()
 		a.other = nil
+		countNormal(ent, flags or a.flags)
 		rawDrawModel(ent, flags, ...)
 		endDraw()
 		drawOutline(ent, info, flags or a.flags)
@@ -762,6 +804,7 @@ local function renderOverride(self, flags)
 	if other then drawInside(self, info, flags, other) return end
 	if not info then self:DrawModel(flags) return end
 	self.ZZZToonDrawn = FrameNumber()
+	countNormal(self, flags)
 	beginDraw(info, self)
 	self:DrawModel(flags)
 	endDraw()
@@ -1073,60 +1116,97 @@ end)
 ---------------------------------------------------------------- benchmark
 
 -- Measures what each part costs in the scene you are looking at. Frame rates from different sessions can't be compared, as the
--- rest of the game changes them too, so this goes through all settings in a row, twice.
+-- rest of the game changes them too, so this goes through all settings in a row, a few times.
+local FULL = 5 -- the setting whose draws are listed
 local BENCH = {
 	{ "off", { enable = 0 } },
 	{ "toon materials only", { enable = 1, outline = 0, eyes_through_hair = 0, gpu_skinning = 1 } },
+	{ "toon materials only, processor skinning", { enable = 1, outline = 0, eyes_through_hair = 0, gpu_skinning = 0 } },
 	{ "+ outline", { enable = 1, outline = 1, eyes_through_hair = 0, gpu_skinning = 1 } },
 	{ "+ outline and eyes through hair", { enable = 1, outline = 1, eyes_through_hair = 0.6, gpu_skinning = 1 } },
-	{ "the same, skinned on the processor", { enable = 1, outline = 1, eyes_through_hair = 0.6, gpu_skinning = 0 } }
+	{ "+ outline and eyes, processor skinning", { enable = 1, outline = 1, eyes_through_hair = 0.6, gpu_skinning = 0 } }
 }
 local BENCH_CVARS = { enable = cvEnable, outline = cvOutline, eyes_through_hair = cvSee, gpu_skinning = cvGpu }
-local SETTLE, MEASURE = 1, 3
+local ROUNDS, SETTLE, MEASURE = 4, 1, 1.5
 local bench
 
 local function stopBench()
 	if not bench then return end
 	for name, value in pairs(bench.saved) do BENCH_CVARS[name]:SetString(value) end
-	bench = nil
+	bench, drawStats = nil, nil
 	hook.Remove("PreRender", "ZZZToonBench")
+	hook.Remove("PreDrawOpaqueRenderables", "ZZZToonBench")
 	hook.Remove("ShutDown", "ZZZToonBench")
+end
+
+-- Single slow frames come from elsewhere and would spoil an average
+local function median(t)
+	table.sort(t)
+	return t[math.ceil(#t / 2)] or 0
+end
+
+local function reportBench(b)
+	local off
+	for i, row in ipairs(BENCH) do
+		local rounds = b.times[i]
+		local low, high = math.huge, 0
+		for _, ms in ipairs(rounds) do low, high = math.min(low, ms), math.max(high, ms) end
+		local ms = median(rounds)
+		off = off or ms
+		say(string.format("%s: %.2f ms (%.0f fps), %+.2f ms, rounds %.2f to %.2f", row[1], ms, 1000 / ms, ms - off, low, high))
+	end
+	local list = {}
+	for ent, kinds in pairs(b.stats) do
+		local total, text = 0, {}
+		for kind, n in SortedPairs(kinds) do
+			total = total + n
+			text[#text + 1] = string.format("%s %.1f", kind, n / b.statFrames)
+		end
+		local name = IsValid(ent) and ent:GetClass() .. " " .. (ent:GetModel() or ""):match("[^/]*$") or "removed"
+		list[#list + 1] = { total, name .. ": " .. table.concat(text, ", ") }
+	end
+	table.sort(list, function(x, y) return x[1] > y[1] end)
+	say(string.format("with everything on, %d characters in %.1f views. Draws per frame:", #list, b.views / b.statFrames))
+	for i = 1, math.min(#list, 10) do say(list[i][2]) end
 end
 
 local function benchStep()
 	local b, now = bench, SysTime()
-	if b.start and now >= b.start then
-		if not b.from then b.from, b.frames, b.passes = now, 0, passes return end
-		b.frames = b.frames + 1
-		if now - b.from < MEASURE then return end
-		local sum = b.sums[b.at]
-		sum.time, sum.frames, sum.passes = sum.time + now - b.from, sum.frames + b.frames, sum.passes + passes - b.passes
-	elseif b.start then
-		return
+	if b.start then
+		if now < b.start then return end
+		if not b.last then
+			b.last, b.stop, b.frames = now, now + MEASURE, {}
+			drawStats = b.at == FULL and b.stats or nil
+			return
+		end
+		b.frames[#b.frames + 1] = (now - b.last) * 1000
+		b.last = now
+		if drawStats then b.statFrames = b.statFrames + 1 end
+		if now < b.stop then return end
+		drawStats = nil
+		table.insert(b.times[b.at], median(b.frames))
 	end
 
 	b.step = b.step + 1
-	if b.step > #BENCH * 2 then
+	if b.step > #BENCH * ROUNDS then
 		stopBench()
-		local off = b.sums[1].time / b.sums[1].frames * 1000
-		for i, row in ipairs(BENCH) do
-			local sum = b.sums[i]
-			local ms = sum.time / sum.frames * 1000
-			say(string.format("%s: %.2f ms (%.0f fps), %+.2f ms, %.1f passes", row[1], ms, 1000 / ms, ms - off, sum.passes / sum.frames))
-		end
+		reportBench(b)
 		return
 	end
 	b.at = (b.step - 1) % #BENCH + 1
 	for name, value in pairs(BENCH[b.at][2]) do BENCH_CVARS[name]:SetString(tostring(value)) end
-	b.start, b.from = now + SETTLE, nil
+	b.start, b.last = now + SETTLE, nil
 end
 
 concommand.Add("zzztoon_bench", function()
 	if bench then stopBench() say("stopped") return end
-	bench = { step = 0, saved = {}, sums = {} }
+	bench = { step = 0, saved = {}, times = {}, stats = {}, statFrames = 0, views = 0 }
 	for name, cv in pairs(BENCH_CVARS) do bench.saved[name] = cv:GetString() end
-	for i = 1, #BENCH do bench.sums[i] = { time = 0, frames = 0, passes = 0 } end
-	say("measuring for " .. #BENCH * 2 * (SETTLE + MEASURE) .. " seconds. Look at your characters, close the console and don't move.")
+	for i = 1, #BENCH do bench.times[i] = {} end
+	say("measuring for " .. #BENCH * ROUNDS * (SETTLE + MEASURE) .. " seconds. Look at your characters, close the console and don't move.")
 	hook.Add("PreRender", "ZZZToonBench", benchStep)
+	hook.Add("PreDrawOpaqueRenderables", "ZZZToonBench", function(_, sky, sky3d)
+		if drawStats and not sky and not sky3d then bench.views = bench.views + 1 end
+	end)
 	hook.Add("ShutDown", "ZZZToonBench", stopBench) -- the settings are saved when the game closes
 end, nil, "Measure what each part of ZZZToon costs in the scene you are looking at")
