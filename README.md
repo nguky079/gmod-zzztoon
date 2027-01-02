@@ -109,7 +109,7 @@ python tools/convert_port.py "C:/my_port/materials/models/someone/character" --p
 | `zzztoon_min_light` | 0.35 | Darkest the key light may get |
 | `zzztoon_light_yaw` | -1 | Fixed light direction in degrees, -1 = follow the map |
 | `zzztoon_outline` | 1 | Outlines on or off |
-| `zzztoon_outline_distance` | 1500 | Where outlines stop, in units. They always stop where they get too thin to see, about 600 units at 1080p |
+| `zzztoon_outline_distance` | 1500 | Where outlines stop, in units. They always stop where they get too thin to see, about 600 units at 1080p, and are left out of water reflections |
 | `zzztoon_gpu_skinning` | 1 | Move the model on the graphics card, 0 = on the processor. Which is faster depends on your computer. Try 0 if a body part looks broken |
 
 To see what each part costs, turn vsync off, look at your characters and run `zzztoon_bench`, then close the console and keep

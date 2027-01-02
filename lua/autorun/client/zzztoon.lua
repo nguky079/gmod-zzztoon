@@ -555,19 +555,50 @@ local function extraFlags(flags) return bit.bor(flags or STUDIO_RENDER or 1, STU
 
 local function countNormal(ent, flags)
 	if not drawStats then return end
-	countDraw(ent, isSeeThroughHalf(flags) and "see-through half" or needsExtras(flags) and "normal" or "shadow map")
+	local kind = isSeeThroughHalf(flags) and "see-through half" or needsExtras(flags) and "normal" or "shadow map"
+	countDraw(ent, string.format("%s [%s]", kind, flags and bit.tohex(flags) or "no flags"))
 end
 
 -- An outline is about 0.08 units wide, see ZT_OUTLINE_SCALE. Past this distance that is less than a tenth of a pixel, so the
 -- character would be drawn twice for nothing. Scopes and high resolutions move it further out.
 local outlineLimit = 1000
+local viewCount = 0
+
+local function targetName()
+	local rt = render.GetRenderTarget()
+	return rt and rt:GetName():lower() or ""
+end
+
 hook.Add("PreDrawOpaqueRenderables", "ZZZToonOutline", function()
 	local view = render.GetViewSetup()
+	viewCount = viewCount + 1
 	outlineLimit = math.max(0.83 * view.width * 0.5 / math.tan(math.rad(math.Clamp(view.fov, 1, 170)) * 0.5), 256)
 end)
 
+-- Whether this draw should get the outline and eye passes. The game can draw the same character several times in one view, for
+-- example when an entity's Draw function doesn't pass its flags on, and only the first time needs them.
+local drawnIn = setmetatable({}, { __mode = "k" })
+local function wantsExtras(ent, flags)
+	if not needsExtras(flags) then return false end
+	local target = targetName()
+	-- Too wobbly to see an outline in. Through the surface it does show on someone who is in the water.
+	if target:find("_rt_waterreflection", 1, true) then return false end
+	if target:find("_rt_waterrefraction", 1, true) and ent:WaterLevel() == 0 then return false end
+
+	local seen, eye = drawnIn[ent], EyePos()
+	if not seen or seen.frame ~= FrameNumber() then
+		seen = { frame = FrameNumber() }
+		drawnIn[ent] = seen
+	end
+	for _, v in ipairs(seen) do
+		if v.view == viewCount and v.target == target and v.eye == eye then return false end
+	end
+	seen[#seen + 1] = { view = viewCount, target = target, eye = Vector(eye.x, eye.y, eye.z) }
+	return true
+end
+
 local function drawOutline(ent, info, flags)
-	if drawing or info.partial or not cvOutline:GetBool() or not needsExtras(flags) then return end
+	if drawing or info.partial or not cvOutline:GetBool() then return end
 	local far = math.min(cvOutlineDist:GetFloat(), outlineLimit)
 	if EyePos():DistToSqr(ent:GetPos()) > far * far then return end
 
@@ -610,7 +641,6 @@ end)
 local function drawSee(ent, info, flags)
 	local see = info.see
 	if drawing or not see or cvSee:GetFloat() <= 0 or not cvFlex:GetBool() then return end
-	if not needsExtras(flags) then return end
 	local distance = EyePos():Distance(ent:GetPos())
 	local far = math.min(SEE_DISTANCE, outlineLimit * 0.66) -- nearer in small views, such as reflections
 	if distance >= far then return end
@@ -734,7 +764,7 @@ wrapGamemode() -- when this file is reloaded
 
 hook.Add("PostPlayerDraw", "ZZZToon", function(ply, flags)
 	local info = postDraw(ply)
-	if not info then return end
+	if not info or not wantsExtras(ply, flags) then return end
 	drawOutline(ply, info, flags)
 	drawSee(ply, info, flags)
 end)
@@ -774,11 +804,14 @@ function ENTITY.DrawModel(ent, flags, ...)
 		countNormal(ent, flags or a.flags)
 		rawDrawModel(ent, flags, ...)
 		endDraw()
-		drawOutline(ent, info, flags or a.flags)
-		drawSee(ent, info, flags or a.flags)
+		if a.extras then
+			drawOutline(ent, info, flags or a.flags)
+			drawSee(ent, info, flags or a.flags)
+		end
 	end
+	local engineFlags, extras = a.flags, a.extras
 	a = beginDraw(info, ent)
-	a.other, a.flags = true, flags
+	a.other, a.flags, a.extras = true, engineFlags, extras
 end
 
 -- Runs another addon's RenderOverride. The model is shaded at the moment that calls DrawModel, with whatever bones, position
@@ -787,7 +820,7 @@ local function drawInside(ent, info, flags, other)
 	ent.ZZZToonBusy = true
 	if info then
 		local a = beginDraw(info, ent)
-		a.other, a.flags = true, flags
+		a.other, a.flags, a.extras = true, flags, wantsExtras(ent, flags)
 	end
 	local ok, err = pcall(other, ent, flags) -- an error in there must not leave any of this on
 	if info then endDraw() end
@@ -808,6 +841,7 @@ local function renderOverride(self, flags)
 	beginDraw(info, self)
 	self:DrawModel(flags)
 	endDraw()
+	if not wantsExtras(self, flags) then return end
 	drawOutline(self, info, flags)
 	drawSee(self, info, flags)
 end
@@ -1166,7 +1200,9 @@ local function reportBench(b)
 		list[#list + 1] = { total, name .. ": " .. table.concat(text, ", ") }
 	end
 	table.sort(list, function(x, y) return x[1] > y[1] end)
-	say(string.format("with everything on, %d characters in %.1f views. Draws per frame:", #list, b.views / b.statFrames))
+	say("with everything on, views per frame:")
+	for name, n in SortedPairs(b.views) do say(string.format("%s: %.1f", name, n / b.statFrames)) end
+	say("draws per frame of " .. #list .. " characters:")
 	for i = 1, math.min(#list, 10) do say(list[i][2]) end
 end
 
@@ -1200,13 +1236,16 @@ end
 
 concommand.Add("zzztoon_bench", function()
 	if bench then stopBench() say("stopped") return end
-	bench = { step = 0, saved = {}, times = {}, stats = {}, statFrames = 0, views = 0 }
+	bench = { step = 0, saved = {}, times = {}, stats = {}, statFrames = 0, views = {} }
 	for name, cv in pairs(BENCH_CVARS) do bench.saved[name] = cv:GetString() end
 	for i = 1, #BENCH do bench.times[i] = {} end
 	say("measuring for " .. #BENCH * ROUNDS * (SETTLE + MEASURE) .. " seconds. Look at your characters, close the console and don't move.")
 	hook.Add("PreRender", "ZZZToonBench", benchStep)
 	hook.Add("PreDrawOpaqueRenderables", "ZZZToonBench", function(_, sky, sky3d)
-		if drawStats and not sky and not sky3d then bench.views = bench.views + 1 end
+		if not drawStats or sky or sky3d then return end
+		local view, target = render.GetViewSetup(), targetName()
+		local name = string.format("%s %dx%d", target == "" and "screen" or target, view.width, view.height)
+		bench.views[name] = (bench.views[name] or 0) + 1
 	end)
 	hook.Add("ShutDown", "ZZZToonBench", stopBench) -- the settings are saved when the game closes
 end, nil, "Measure what each part of ZZZToon costs in the scene you are looking at")
