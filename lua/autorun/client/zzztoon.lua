@@ -510,16 +510,19 @@ local function countDraw(ent, kind)
 	t[kind] = (t[kind] or 0) + 1
 end
 
--- The script that asked for the draw that is running, or "the game"
+-- The scripts behind the draw that is running, the one that started it first. The last one is often just a wrapper that
+-- passes on a draw from elsewhere, so it isn't enough by itself.
 local function drawCaller()
-	for level = 2, 20 do
+	local chain = {}
+	for level = 2, 60 do
 		local at = debug.getinfo(level, "Sl")
 		if not at then break end
-		if at.what ~= "C" and at.currentline > 0 and not at.short_src:find("zzztoon.lua", 1, true) then
-			return at.short_src .. ":" .. at.currentline
+		local file = at.short_src
+		if at.what ~= "C" and at.currentline > 0 and not file:find("zzztoon.lua", 1, true) and not file:find("includes/modules/hook.lua", 1, true) then
+			table.insert(chain, 1, file:gsub("^addons/", "") .. ":" .. at.currentline)
 		end
 	end
-	return "the game"
+	return #chain > 0 and table.concat(chain, " > ") or "the game"
 end
 
 local function setMaterials(a)
