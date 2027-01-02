@@ -114,7 +114,8 @@ python tools/convert_port.py "C:/my_port/materials/models/someone/character" --p
 
 To see what each part costs, turn vsync off, look at your characters and run `zzztoon_bench`, then close the console and keep
 still for a minute. It tries every setting in the same scene, reports the frame times and what was drawn in chat and the
-console, and puts your settings back.
+console, and puts your settings back. `zzztoon_draws` only lists how often each character is drawn and which script asked for
+it, which takes two seconds.
 
 If the game still runs slowly, `zzztoon_eyes_through_hair 0` saves the most near characters (three extra passes), then `zzztoon_outline 0` (one extra pass).
 

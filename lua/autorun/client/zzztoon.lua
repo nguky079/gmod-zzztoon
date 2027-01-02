@@ -501,13 +501,25 @@ local rawDrawModel = ENTITY.ZZZToonDrawModel
 -- set, and this is what it's for: { ent, info, extra = an outline or eye pass, early = set from a hook, other = drawInside }
 local active
 
--- For zzztoon_bench: { [entity] = { [kind of draw] = count } } while it runs
-local drawStats
+-- While zzztoon_bench or zzztoon_draws count: { stats = { [entity] = { [kind of draw] = count } }, frames = n, views = { [name] = count } }
+local counting
 local function countDraw(ent, kind)
-	if not drawStats then return end
-	local t = drawStats[ent] or {}
-	drawStats[ent] = t
+	if not counting then return end
+	local t = counting.stats[ent] or {}
+	counting.stats[ent] = t
 	t[kind] = (t[kind] or 0) + 1
+end
+
+-- The script that asked for the draw that is running, or "the game"
+local function drawCaller()
+	for level = 2, 20 do
+		local at = debug.getinfo(level, "Sl")
+		if not at then break end
+		if at.what ~= "C" and at.currentline > 0 and not at.short_src:find("zzztoon.lua", 1, true) then
+			return at.short_src .. ":" .. at.currentline
+		end
+	end
+	return "the game"
 end
 
 local function setMaterials(a)
@@ -554,9 +566,9 @@ local function needsExtras(flags) return not (flags and bit.band(flags, SPECIAL_
 local function extraFlags(flags) return bit.bor(flags or STUDIO_RENDER or 1, STUDIO_SKIP_DECALS or 0) end
 
 local function countNormal(ent, flags)
-	if not drawStats then return end
-	local kind = isSeeThroughHalf(flags) and "see-through half" or needsExtras(flags) and "normal" or "shadow map"
-	countDraw(ent, string.format("%s [%s]", kind, flags and bit.tohex(flags) or "no flags"))
+	if not counting then return end
+	local kind = isSeeThroughHalf(flags) and "see-through half" or needsExtras(flags) and "normal" or "depth pass"
+	countDraw(ent, string.format("%s [%s] by %s", kind, flags and bit.tohex(flags) or "no flags", drawCaller()))
 end
 
 -- An outline is about 0.08 units wide, see ZT_OUTLINE_SCALE. Past this distance that is less than a tenth of a pixel, so the
@@ -1164,12 +1176,50 @@ local BENCH_CVARS = { enable = cvEnable, outline = cvOutline, eyes_through_hair 
 local ROUNDS, SETTLE, MEASURE = 4, 1, 1.5
 local bench
 
+local function newCount() return { stats = {}, frames = 0, views = {} } end
+
+local function startCounting(count)
+	counting = count
+	hook.Add("PreDrawOpaqueRenderables", "ZZZToonCount", function(_, sky, sky3d)
+		if sky or sky3d then return end
+		local view, target = render.GetViewSetup(), targetName()
+		local name = string.format("%s %dx%d", target == "" and "screen" or target, view.width, view.height)
+		count.views[name] = (count.views[name] or 0) + 1
+	end)
+	hook.Add("PreRender", "ZZZToonCount", function() count.frames = count.frames + 1 end)
+end
+
+local function stopCounting()
+	counting = nil
+	hook.Remove("PreDrawOpaqueRenderables", "ZZZToonCount")
+	hook.Remove("PreRender", "ZZZToonCount")
+end
+
+local function reportCount(count)
+	local frames = math.max(count.frames, 1)
+	say("views per frame:")
+	for name, n in SortedPairs(count.views) do say(string.format("  %s: %.1f", name, n / frames)) end
+	local list = {}
+	for ent, kinds in pairs(count.stats) do
+		local total = 0
+		for _, n in pairs(kinds) do total = total + n end
+		local name = IsValid(ent) and ent:GetClass() .. " " .. (ent:GetModel() or ""):match("[^/]*$") or "removed"
+		list[#list + 1] = { total = total, name = name, kinds = kinds }
+	end
+	table.sort(list, function(x, y) return x.total > y.total end)
+	say("draws per frame of " .. #list .. " characters:")
+	for i = 1, math.min(#list, 10) do
+		say("  " .. list[i].name)
+		for kind, n in SortedPairs(list[i].kinds) do say(string.format("    %.1f %s", n / frames, kind)) end
+	end
+end
+
 local function stopBench()
 	if not bench then return end
 	for name, value in pairs(bench.saved) do BENCH_CVARS[name]:SetString(value) end
-	bench, drawStats = nil, nil
+	bench = nil
+	stopCounting()
 	hook.Remove("PreRender", "ZZZToonBench")
-	hook.Remove("PreDrawOpaqueRenderables", "ZZZToonBench")
 	hook.Remove("ShutDown", "ZZZToonBench")
 end
 
@@ -1189,21 +1239,8 @@ local function reportBench(b)
 		off = off or ms
 		say(string.format("%s: %.2f ms (%.0f fps), %+.2f ms, rounds %.2f to %.2f", row[1], ms, 1000 / ms, ms - off, low, high))
 	end
-	local list = {}
-	for ent, kinds in pairs(b.stats) do
-		local total, text = 0, {}
-		for kind, n in SortedPairs(kinds) do
-			total = total + n
-			text[#text + 1] = string.format("%s %.1f", kind, n / b.statFrames)
-		end
-		local name = IsValid(ent) and ent:GetClass() .. " " .. (ent:GetModel() or ""):match("[^/]*$") or "removed"
-		list[#list + 1] = { total, name .. ": " .. table.concat(text, ", ") }
-	end
-	table.sort(list, function(x, y) return x[1] > y[1] end)
-	say("with everything on, views per frame:")
-	for name, n in SortedPairs(b.views) do say(string.format("%s: %.1f", name, n / b.statFrames)) end
-	say("draws per frame of " .. #list .. " characters:")
-	for i = 1, math.min(#list, 10) do say(list[i][2]) end
+	say("with everything on:")
+	reportCount(b.count)
 end
 
 local function benchStep()
@@ -1212,14 +1249,13 @@ local function benchStep()
 		if now < b.start then return end
 		if not b.last then
 			b.last, b.stop, b.frames = now, now + MEASURE, {}
-			drawStats = b.at == FULL and b.stats or nil
+			if b.at == FULL then startCounting(b.count) end
 			return
 		end
 		b.frames[#b.frames + 1] = (now - b.last) * 1000
 		b.last = now
-		if drawStats then b.statFrames = b.statFrames + 1 end
 		if now < b.stop then return end
-		drawStats = nil
+		stopCounting()
 		table.insert(b.times[b.at], median(b.frames))
 	end
 
@@ -1236,16 +1272,21 @@ end
 
 concommand.Add("zzztoon_bench", function()
 	if bench then stopBench() say("stopped") return end
-	bench = { step = 0, saved = {}, times = {}, stats = {}, statFrames = 0, views = {} }
+	bench = { step = 0, saved = {}, times = {}, count = newCount() }
 	for name, cv in pairs(BENCH_CVARS) do bench.saved[name] = cv:GetString() end
 	for i = 1, #BENCH do bench.times[i] = {} end
 	say("measuring for " .. #BENCH * ROUNDS * (SETTLE + MEASURE) .. " seconds. Look at your characters, close the console and don't move.")
 	hook.Add("PreRender", "ZZZToonBench", benchStep)
-	hook.Add("PreDrawOpaqueRenderables", "ZZZToonBench", function(_, sky, sky3d)
-		if not drawStats or sky or sky3d then return end
-		local view, target = render.GetViewSetup(), targetName()
-		local name = string.format("%s %dx%d", target == "" and "screen" or target, view.width, view.height)
-		bench.views[name] = (bench.views[name] or 0) + 1
-	end)
 	hook.Add("ShutDown", "ZZZToonBench", stopBench) -- the settings are saved when the game closes
 end, nil, "Measure what each part of ZZZToon costs in the scene you are looking at")
+
+concommand.Add("zzztoon_draws", function()
+	if counting or bench then say("already measuring") return end
+	local count = newCount()
+	startCounting(count)
+	timer.Simple(2, function()
+		if counting ~= count then return end
+		stopCounting()
+		reportCount(count)
+	end)
+end, nil, "List how often each character is drawn per frame, and by what")
